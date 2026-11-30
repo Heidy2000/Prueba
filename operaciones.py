@@ -1349,9 +1349,32 @@ def _X_hoja_resumen(wb, meta, r, secciones=None):
     ws.freeze_panes = "A4"
 
 
+def _X_items(ws, fila, it: pd.DataFrame, valores, formatos) -> int:
+    """Filas de la tabla por ítem. Los ítems sin presupuesto van bajo una fila «Otros artículos sin presupuesto» con sus cifras sumadas; sus
+    ítems quedan agrupados (plegados) y se abren con el + del margen. El total de la tabla no cambia."""
+    sin = (it["presupuesto_esc"] <= 0) & (it["item"] != SIN_ITEM_SAP)
+    con, sp, sap = it[~sin & (it["item"] != SIN_ITEM_SAP)], it[sin], it[it["item"] == SIN_ITEM_SAP]
+    for row in con.itertuples(index=False):
+        fila = _X_escribir(ws, fila, valores(row), formatos)
+    if len(sp):
+        pe, e = float(sp["presupuesto"].sum()), float(sp["ejecutado"].sum())
+        padre = SimpleNamespace(item=f"{SIN_PRESUPUESTO} ({len(sp)} ítems)", cantidad=float(sp["cantidad"].sum()), presupuesto_esc=float(sp["presupuesto_esc"].sum()),
+                                presupuesto=pe, ejecutado=e, variacion=e - pe, pct=(e / pe) if pe > 0 else float("nan"),
+                                peso=float(sp["peso"].sum()))
+        fila = _X_escribir(ws, fila, valores(padre), formatos, "sub")
+        ini = fila
+        for row in sp.itertuples(index=False):
+            fila = _X_escribir(ws, fila, valores(row), formatos)
+        ws.row_dimensions.group(ini, fila - 1, outline_level=1, hidden=True)
+    for row in sap.itertuples(index=False):
+        fila = _X_escribir(ws, fila, valores(row), formatos)
+    return fila
+
+
 # ---------------------------------------------------------------------------------------------------------------- hojas
 def _X_hoja_detalle(wb, meta, s):
     ws = wb.create_sheet(s["hoja_excel"])
+    ws.sheet_properties.outlinePr.summaryBelow = False          # el + de los ítems agrupados queda en la fila de arriba («Otros artículos sin presupuesto»)
     cant = s["unidad"] == "unidades"
     fv = _X_F_CANT if cant else _X_F_PESOS
     u = "unidades" if cant else "pesos"
@@ -1374,8 +1397,7 @@ def _X_hoja_detalle(wb, meta, s):
         fila = _X_cabecera_tabla(ws, fila, ["Ítem", "Cantidad presupuestada (total)", "Cantidad presupuestada al corte", "Cantidad ejecutada",
                                           "Diferencia", "% ejecución", "% de la cantidad presupuestada"])
         fi = [None, "#,##0", "#,##0", fv, fv, _X_F_PCT, _X_F_PCT]
-        for row in it.itertuples(index=False):
-            fila = _X_escribir(ws, fila, [row.item, row.presupuesto_esc, row.presupuesto, row.ejecutado, row.variacion, _X_num(row.pct), _X_num(row.peso)], fi)
+        fila = _X_items(ws, fila, it, lambda row: [row.item, row.presupuesto_esc, row.presupuesto, row.ejecutado, row.variacion, _X_num(row.pct), _X_num(row.peso)], fi)
         pt = it["presupuesto"].sum()
         fila = _X_escribir(ws, fila, ["Total", it["presupuesto_esc"].sum(), pt, it["ejecutado"].sum(), it["variacion"].sum(),
                                     _X_num(it["ejecutado"].sum() / pt) if pt > 0 else None, None], fi, "tot")
@@ -1383,9 +1405,8 @@ def _X_hoja_detalle(wb, meta, s):
         fila = _X_cabecera_tabla(ws, fila, ["Ítem", "Cantidad presupuestada", "Presupuesto total", "Presupuesto al corte",
                                           "% ejecución", "Ejecutado", "Variación", "% del presupuesto"])
         fi = [None, "#,##0", fv, fv, _X_F_PCT, fv, fv, _X_F_PCT]
-        for row in it.itertuples(index=False):
-            fila = _X_escribir(ws, fila, [row.item, _X_num(row.cantidad), row.presupuesto_esc, row.presupuesto,
-                                        _X_num(row.pct), row.ejecutado, row.variacion, _X_num(row.peso)], fi)
+        fila = _X_items(ws, fila, it, lambda row: [row.item, _X_num(row.cantidad), row.presupuesto_esc, row.presupuesto,
+                                                   _X_num(row.pct), row.ejecutado, row.variacion, _X_num(row.peso)], fi)
         pt = it["presupuesto"].sum()
         fila = _X_escribir(ws, fila, ["Total", it["cantidad"].sum(), it["presupuesto_esc"].sum(), pt, _X_num(it["ejecutado"].sum() / pt) if pt > 0 else None,
                                     it["ejecutado"].sum(), it["variacion"].sum(), None], fi, "tot")
