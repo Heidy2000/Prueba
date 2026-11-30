@@ -25,7 +25,7 @@ import sispo_oper as OS
 from ui import (COLOR_EMPRESA, EMPRESAS, MESES, MESES_L, a_db, ahora, estilo_grafico, exigir_admin, figura_ppto_ejec_empresas, grafico_distribucion,
                 insertar_por_lotes, selector_escenario, texto_periodo, titulo_tarjeta)
 
-VERSION = "v3 · 9-nov-2026"          # se muestra en el encabezado: sirve para confirmar qué versión está corriendo
+VERSION = "v4 · 29-nov-2026"          # se muestra en el encabezado: sirve para confirmar qué versión está corriendo
 RUBRO_COD = "3.1"
 MOSTRAR_PAPELERIA = False        # False: la página no muestra Papelería (ni su pestaña ni su resumen en cantidades); los datos y el informe no cambian
 HOJAS = [OS.HOJA_PAPELERIA, OS.HOJA_CONSUMIBLES, OS.HOJA_HERRAMIENTAS, OS.HOJA_OTROS]
