@@ -33,6 +33,7 @@ RAIZ_HOJA = {"PAPELERIA": "Papelería", "CONSUMIBLE": "Consumibles", "HERRAMIENT
 RAIZ_LIBRO = {**RAIZ_HOJA, "OTROS": "Bolsas"}                    # nombres de hoja del libro (acepta «Bolsas» u «Otros»)
 SIN_HOJA = OS.SIN_HOJA
 SIN_PRESUPUESTO = "Otros artículos sin presupuesto"          # fila que reúne los ítems sin presupuesto (viven en Herramientas)
+SIN_EJECUCION = "Otros artículos sin ejecución"                # fila que reúne los ítems con presupuesto y sin ejecución
 SIN_ITEM_SAP = "Otros movimientos de SAP (sin ítem)"
 TODAS = "Consolidado"
 
@@ -776,20 +777,30 @@ def _graficos_costo(S):
             st.plotly_chart(estilo_grafico(fig, 300), width="stretch", config={"displayModeBar": False})
 
 
+def _grupos_items(it: pd.DataFrame):
+    """Parte la tabla de ítems en (con ejecución, sin ejecución, sin presupuesto, movimiento de SAP sin ítem). Un solo criterio para la pantalla
+    y el Excel: «sin presupuesto» = el escenario no le asigna nada; «sin ejecución» = tiene presupuesto y aún no hay nada ejecutado."""
+    sap = it[it["item"] == SIN_ITEM_SAP]
+    r = it[it["item"] != SIN_ITEM_SAP]
+    sin_ppto = r[r["presupuesto_esc"] <= 0]
+    r = r[r["presupuesto_esc"] > 0]
+    return r[r["ejecutado"] > 0], r[r["ejecutado"] <= 0], sin_ppto, sap
+
+
 def _filas_items(it: pd.DataFrame, tope: int | None = None) -> list[dict]:
     """Ítems con presupuesto (al corte) o ejecución, de mayor a menor ejecutado, listos para `E.tabla_visual`. Las cifras son las de `_items`.
-    Los ítems SIN presupuesto en el escenario se unifican en una sola fila «Otros artículos sin presupuesto» (al final), que se abre en esos
-    ítems; el movimiento de SAP sin ítem va aparte."""
+    Al final van dos filas que se abren en sus ítems: «Otros artículos sin ejecución» (con presupuesto, sin ejecutar) y «Otros artículos sin
+    presupuesto»; el movimiento de SAP sin ítem va aparte."""
     g = it[(it["presupuesto"] > 0) | (it["ejecutado"] > 0)].sort_values(["ejecutado", "presupuesto"], ascending=False)
-    sin = (g["presupuesto_esc"] <= 0) & (g["item"] != SIN_ITEM_SAP)
     filas = lambda d: [dict(nombre=r.item, presupuesto=float(r.presupuesto), ejecutado=float(r.ejecutado)) for r in d.itertuples()]
-    con, sp, sap = g[~sin & (g["item"] != SIN_ITEM_SAP)], g[sin], g[g["item"] == SIN_ITEM_SAP]
+    con, sin_ej, sin_pp, sap = _grupos_items(g)
     if tope:
         con = con.head(tope)
     out = filas(con)
-    if len(sp):
-        out.append(dict(nombre=SIN_PRESUPUESTO, presupuesto=float(sp["presupuesto"].sum()), ejecutado=float(sp["ejecutado"].sum()),
-                        sub=f"{len(sp)} ítems", hijos=filas(sp)))
+    for titulo, d in ((SIN_EJECUCION, sin_ej), (SIN_PRESUPUESTO, sin_pp)):
+        if len(d):
+            out.append(dict(nombre=titulo, presupuesto=float(d["presupuesto"].sum()), ejecutado=float(d["ejecutado"].sum()),
+                            sub=f"{len(d)} ítems", hijos=filas(d)))
     return out + filas(sap)
 
 
@@ -1350,20 +1361,20 @@ def _X_hoja_resumen(wb, meta, r, secciones=None):
 
 
 def _X_items(ws, fila, it: pd.DataFrame, valores, formatos) -> int:
-    """Filas de la tabla por ítem. Los ítems sin presupuesto van bajo una fila «Otros artículos sin presupuesto» con sus cifras sumadas; sus
+    """Filas de la tabla por ítem. Los ítems sin ejecución y los sin presupuesto van bajo una fila «Otros artículos…» con sus cifras sumadas; sus
     ítems quedan agrupados (plegados) y se abren con el + del margen. El total de la tabla no cambia."""
-    sin = (it["presupuesto_esc"] <= 0) & (it["item"] != SIN_ITEM_SAP)
-    con, sp, sap = it[~sin & (it["item"] != SIN_ITEM_SAP)], it[sin], it[it["item"] == SIN_ITEM_SAP]
+    con, sin_ej, sin_pp, sap = _grupos_items(it)
     for row in con.itertuples(index=False):
         fila = _X_escribir(ws, fila, valores(row), formatos)
-    if len(sp):
-        pe, e = float(sp["presupuesto"].sum()), float(sp["ejecutado"].sum())
-        padre = SimpleNamespace(item=f"{SIN_PRESUPUESTO} ({len(sp)} ítems)", cantidad=float(sp["cantidad"].sum()), presupuesto_esc=float(sp["presupuesto_esc"].sum()),
-                                presupuesto=pe, ejecutado=e, variacion=e - pe, pct=(e / pe) if pe > 0 else float("nan"),
-                                peso=float(sp["peso"].sum()))
+    for titulo, d in ((SIN_EJECUCION, sin_ej), (SIN_PRESUPUESTO, sin_pp)):
+        if not len(d):
+            continue
+        pe, e = float(d["presupuesto"].sum()), float(d["ejecutado"].sum())
+        padre = SimpleNamespace(item=f"{titulo} ({len(d)} ítems)", cantidad=float(d["cantidad"].sum()), presupuesto_esc=float(d["presupuesto_esc"].sum()),
+                                presupuesto=pe, ejecutado=e, variacion=e - pe, pct=(e / pe) if pe > 0 else float("nan"), peso=float(d["peso"].sum()))
         fila = _X_escribir(ws, fila, valores(padre), formatos, "sub")
         ini = fila
-        for row in sp.itertuples(index=False):
+        for row in d.itertuples(index=False):
             fila = _X_escribir(ws, fila, valores(row), formatos)
         ws.row_dimensions.group(ini, fila - 1, outline_level=1, hidden=True)
     for row in sap.itertuples(index=False):
