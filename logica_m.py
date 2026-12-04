@@ -835,6 +835,55 @@ def arbol_placas(vistas: dict, placa: str | None = None, conceptos: list[str] | 
     return _arbol(vistas["por_placa"], vistas["por_placa_concepto"], placa, conceptos, estados)
 
 
+N_REFERENCIAS = 5
+
+
+def _cod_referencia(mov: pd.DataFrame) -> pd.Series:
+    """Código de referencia (SISPO `codigo_articulo`) de cada movimiento; vacío si el movimiento no trae referencia (SAP sin detalle)."""
+    if "codigo_articulo" not in mov:
+        return pd.Series("", index=mov.index)
+    c = mov["codigo_articulo"].astype("string").str.strip().fillna("")
+    return c.mask(c.str.lower().isin(["nan", "none", "<na>"]), "").astype(str)
+
+
+def referencias_top(mov: pd.DataFrame, n: int = N_REFERENCIAS) -> tuple[pd.DataFrame, float, float]:
+    """Las `n` referencias de mayor participación en el valor de mantenimiento. UNA sola definición para la página y la presentación.
+
+    `mov` = los movimientos que componen el total que se está viendo (los mismos de los indicadores). Total = suma de `valor` de TODOS
+    ellos, tengan o no referencia; la participación de una referencia es su valor / ese total. Referencia = `codigo_articulo` de SISPO;
+    el nombre es el `articulo` tal como viene (el más frecuente de ese código). Los movimientos de SAP sin detalle no traen referencia:
+    cuentan en el total pero no en ninguna referencia (se devuelven aparte como `sin_referencia`).
+    Devuelve (tabla, total, sin_referencia); tabla: referencia, articulo, ejecutado, participacion, movimientos, placas, cantidad."""
+    cols = ["referencia", "articulo", "ejecutado", "participacion", "movimientos", "placas", "cantidad"]
+    if mov is None or mov.empty:
+        return pd.DataFrame(columns=cols), 0.0, 0.0
+    m = mov.assign(_ref=_cod_referencia(mov), _val=pd.to_numeric(mov["valor"], errors="coerce").fillna(0.0))
+    total = float(m["_val"].sum())
+    con = m[m["_ref"] != ""]
+    sin_ref = float(m.loc[m["_ref"] == "", "_val"].sum())
+    if con.empty:
+        return pd.DataFrame(columns=cols), total, sin_ref
+    nombre = (con["articulo"] if "articulo" in con else pd.Series("", index=con.index)).astype(str)
+    nombres = con.assign(_a=nombre).groupby("_ref")["_a"].agg(lambda x: x.mode().iloc[0] if len(x.mode()) else "")
+    plac = con["placa"] if "placa" in con else pd.Series("", index=con.index)
+    cant = pd.to_numeric(con["cantidad"], errors="coerce").fillna(0.0) if "cantidad" in con else pd.Series(0.0, index=con.index)
+    g = con.assign(_p=plac, _c=cant).groupby("_ref").agg(ejecutado=("_val", "sum"), movimientos=("_val", "size"),
+                                                         placas=("_p", lambda x: x[(x.astype(str) != "") & (x.astype(str) != SIN_PLACA)].nunique()),
+                                                         cantidad=("_c", "sum"))
+    g["articulo"] = nombres
+    g = g.reset_index().rename(columns={"_ref": "referencia"})
+    g["participacion"] = g["ejecutado"] / total if total else 0.0
+    g = g.sort_values(["ejecutado", "referencia"], ascending=[False, True]).head(n).reset_index(drop=True)
+    return g[cols], total, sin_ref
+
+
+def movimientos_referencia(mov: pd.DataFrame, referencia: str) -> pd.DataFrame:
+    """Los movimientos de UNA referencia (mismo criterio de código que `referencias_top`)."""
+    if mov is None or mov.empty:
+        return mov
+    return mov[_cod_referencia(mov) == str(referencia)]
+
+
 def arbol_ts(vistas: dict, placa: str | None = None, conceptos: list[str] | None = None,
              estados: list[str] | None = None) -> list[dict]:
     """Pestaña Tecnomecánica y SOAT: placa -> [Tecnomecánica, SOAT]."""
@@ -1176,7 +1225,7 @@ def escribir_informe_mensual(hojas: dict[str, pd.DataFrame], titulo: str = "") -
                     ws.column_dimensions[letra].width = 22 if c in ("Estado", "Tipo de vehículo") else 14
                 else:
                     ws.column_dimensions[letra].width = 20
-                fmt = "0.0%" if c == "% ejecución" else ("#,##0" if (c in ("Presupuesto", "Variación") or str(c).startswith("Ejecución")) else
+                fmt = "0.0%" if c in ("% ejecución", "% del total") else ("#,##0" if (c in ("Presupuesto", "Variación", "Valor ejecutado") or str(c).startswith("Ejecución")) else
                                                         ("#,##0" if c == "Movimientos" else None))
                 if fmt:
                     for i in range(f0 + 1, f0 + len(df) + 1):
@@ -1187,317 +1236,6 @@ def escribir_informe_mensual(hojas: dict[str, pd.DataFrame], titulo: str = "") -
             ws.freeze_panes = ws.cell(row=f0 + 1, column=2)
             ws.auto_filter.ref = f"A{f0}:{ws.cell(row=f0 + len(df), column=len(df.columns)).coordinate}"
     return buf.getvalue()
-
-
-_FMT_PESOS = '"$"\\ #,##0.00;[Red]\\-"$"\\ #,##0.00'          # negativos en rojo
-_ESTADO_COLOR = {"Sobre ejecutado": "FADBD8", "Sin presupuesto asignado": "FADBD8", "Pendiente de clasificación": "FFF3CD",
-                 "Presupuesto agotado": "FFF3CD", "Dentro del presupuesto": "DDF3E4", "Sin ejecución": "F2F2F2"}
-_TIPO_HOJA = {"Por concepto de gasto": "concepto", "Por placa": "placa", "Por placa y concepto": "placa_concepto"}
-_COLOR_PESTANA = {"Resumen": "2E7D32", "Reclasificación": "2E7D32", "Por concepto de gasto": "1F3A5F", "Por placa": "1F3A5F",
-                  "Por placa y concepto": "7F8C8D", "Pendientes por referencia": "C0392B"}
-
-
-def escribir_informe_diseno(hojas: dict[str, pd.DataFrame], resaltar: str | None = None, resumen=None,
-                            rotulo_ppto: str = "Presupuesto", extra_placa: pd.DataFrame | None = None,
-                            extra_solo_sobre: tuple = ()) -> bytes:
-    """Informe «ejecución vs presupuesto por mes» con el diseño del libro de seguimiento: encabezado azul, «Saldo por ejecutar
-    (ppto − ejecución)» y «% del presupuesto usado» como FÓRMULAS (con barra azul de avance), estado con color, negativos en rojo,
-    secciones y subtotales en «Por concepto de gasto» y total en «Por placa». Las hojas «Por concepto de gasto», «Por placa» y
-    «Por placa y concepto» salen de `tabla_por_mes`; las demás se escriben tal cual (encabezado, anchos, pesos con rojo).
-    `extra_placa` = columnas adicionales para «Por placa» (una fila por «Placa»); las de `extra_solo_sobre` solo se llenan en las placas con
-    estado «Sobre ejecutado». `resaltar` = concepto cuya fila se pinta de amarillo (p. ej. OTROS). `resumen` = función que llena la hoja «Resumen» (ver
-    `hoja_resumen_mantenimiento`); si no se da, esa hoja se escribe como una tabla simple."""
-    from openpyxl import Workbook
-    from openpyxl.formatting.rule import CellIsRule, DataBarRule
-    from openpyxl.styles import Alignment, Font, PatternFill
-    from openpyxl.utils import get_column_letter as col_l
-    azul, claro, amar = PatternFill("solid", fgColor="1F3A5F"), PatternFill("solid", fgColor="E8EEF7"), PatternFill("solid", fgColor="FFF3CD")
-    wb = Workbook()
-    wb.remove(wb.active)
-
-    def encabezado(ws, textos):
-        for j, t in enumerate(textos, start=1):
-            c = ws.cell(row=1, column=j, value=t)
-            c.font, c.fill, c.alignment = Font(bold=True, color="FFFFFF"), azul, Alignment(wrap_text=True, vertical="center", horizontal="center")
-        ws.row_dimensions[1].height = 36
-
-    for nombre, df in hojas.items():
-        ws = wb.create_sheet(nombre[:31])
-        ws.sheet_properties.tabColor = _COLOR_PESTANA.get(nombre, "7F8C8D")
-        tipo = _TIPO_HOJA.get(nombre)
-        if nombre == "Resumen" and resumen is not None:
-            resumen(ws)
-            continue
-        if tipo is None:                                                     # hoja simple
-            encabezado(ws, [str(c) for c in df.columns])
-            for i, fila in enumerate(df.itertuples(index=False), start=2):
-                for j, v in enumerate(fila, start=1):
-                    v = None if (not isinstance(v, str) and pd.isna(v)) else v
-                    c = ws.cell(row=i, column=j, value=v)
-                    nom_c = str(df.columns[j - 1])
-                    if isinstance(v, float):
-                        c.number_format = "0.0%" if nom_c.startswith("%") else ("#,##0.##" if nom_c.startswith("Cantidad") else _FMT_PESOS)
-                    elif isinstance(v, str) and len(v) > 70:
-                        c.alignment = Alignment(wrap_text=True, vertical="top")
-            for j, c in enumerate(df.columns, start=1):
-                largo = max([len(str(c))] + [len(str(x)) for x in df[c].head(200) if isinstance(x, str)] or [10])
-                ws.column_dimensions[col_l(j)].width = min(max(14, largo + 2), 70 if j > 1 else 48)
-            ws.freeze_panes = "A2"
-            if nombre == "Detalle sobre ejecución" and len(df):
-                ws.auto_filter.ref = f"A1:{col_l(len(df.columns))}{len(df) + 1}"
-                for i in range(2, len(df) + 2):                      # origen con color; la fila «Resto» en gris cursiva
-                    ws.cell(row=i, column=3).fill = PatternFill("solid", fgColor="DDEBF7" if ws.cell(row=i, column=3).value == "SISPO" else "FFF2CC")
-                    if str(ws.cell(row=i, column=8).value).startswith("Resto"):
-                        for j in range(1, len(df.columns) + 1):
-                            ws.cell(row=i, column=j).font = Font(italic=True, color="595959")
-                ws.freeze_panes = "D2"
-            continue
-        cols = list(df.columns)
-        ip = cols.index("Presupuesto")
-        ejec = [c for c in cols if str(c).startswith("Ejecución")]
-        claves = [c for c in cols[:ip] if c != "Ámbito"]
-        df = df[df[cols[0]].astype(str) != "TOTAL"] if str(df.iloc[-1, 0]) == "TOTAL" else df
-        nk, ne = len(claves), len(ejec)
-        c_pre, c_e0 = nk + 1, nk + 2
-        c_sal, c_pct, c_est, c_mov = c_e0 + ne, c_e0 + ne + 1, c_e0 + ne + 2, c_e0 + ne + 3
-        L_ = {k: col_l(v) for k, v in dict(pre=c_pre, e0=c_e0, e1=c_e0 + ne - 1, sal=c_sal, pct=c_pct).items()}
-        encabezado(ws, [*claves, rotulo_ppto, *[str(c).replace("Ejecución ", "Ejecución\n") for c in ejec],
-                        "Saldo por ejecutar\n(ppto − ejecución)", "% del presupuesto\nusado", "Estado", "Movimientos"])
-
-        def fila(r, reg, total=False):
-            for j, k in enumerate(claves, start=1):
-                ws.cell(row=r, column=j, value=reg[k] if not pd.isna(reg[k]) else None)
-            ws.cell(row=r, column=c_pre, value=float(reg["Presupuesto"]))
-            for j, e in enumerate(ejec):
-                ws.cell(row=r, column=c_e0 + j, value=float(reg[e]))
-            p, suma = f"{L_['pre']}{r}", f"SUM({L_['e0']}{r}:{L_['e1']}{r})"
-            ws.cell(row=r, column=c_sal, value=f'=IF({p}=0,"n/a",{p}-{suma})')
-            ws.cell(row=r, column=c_pct, value=f"=IF({p}=0,0,{suma}/{p})")
-            ws.cell(row=r, column=c_est, value=reg["Estado"] if not pd.isna(reg["Estado"]) else None)
-            ws.cell(row=r, column=c_mov, value=int(reg["Movimientos"]))
-            if resaltar and nk and str(reg[claves[-1]]) == resaltar:
-                for j in range(1, c_mov + 1):
-                    ws.cell(row=r, column=j).fill = amar
-
-        def total(r, rotulo, filas_ref, a=None):
-            """Fila de total: `filas_ref` = lista de rangos (a, b) a sumar, o de filas sueltas."""
-            ws.cell(row=r, column=1, value=rotulo)
-            for j in [c_pre, *range(c_e0, c_e0 + ne), c_mov]:
-                L1 = col_l(j)
-                ws.cell(row=r, column=j, value="=" + "+".join(f"SUM({L1}{x}:{L1}{y})" for x, y in filas_ref))
-            p, suma = f"{L_['pre']}{r}", f"SUM({L_['e0']}{r}:{L_['e1']}{r})"
-            ws.cell(row=r, column=c_sal, value=f"={p}-{suma}")
-            ws.cell(row=r, column=c_pct, value=f'=IF({p}=0,"",{suma}/{p})')
-            for j in range(1, c_mov + 1):
-                ws.cell(row=r, column=j).font, ws.cell(row=r, column=j).fill = Font(bold=True), claro
-
-        rangos_datos, r = [], 2
-        if tipo == "concepto":
-            subt = []
-            for rotulo, amb in (("A. Conceptos de gasto atribuidos a placas", AMB_PLACAS),
-                                ("B. Conceptos generales (sin placa: In House, grúa, lavado…)", AMB_GEN)):
-                sub = df[df["Ámbito"] == amb]
-                if sub.empty:
-                    continue
-                for j in range(1, c_mov + 1):
-                    ws.cell(row=r, column=j).fill = claro
-                ws.cell(row=r, column=1, value=rotulo).font = Font(bold=True, color="1F3A5F")
-                r += 1
-                a = r
-                for reg in sub.to_dict("records"):
-                    fila(r, reg); r += 1
-                rangos_datos.append((a, r - 1))
-                total(r, "Subtotal " + ("placas" if amb == AMB_PLACAS else "generales"), [(a, r - 1)]); subt.append(r); r += 2
-            if subt:
-                ws.cell(row=r, column=1, value="TOTAL FLOTA")
-                for j in [c_pre, *range(c_e0, c_e0 + ne), c_mov]:
-                    ws.cell(row=r, column=j, value="=" + "+".join(f"{col_l(j)}{x}" for x in subt))
-                p, suma = f"{L_['pre']}{r}", f"SUM({L_['e0']}{r}:{L_['e1']}{r})"
-                ws.cell(row=r, column=c_sal, value=f"={p}-{suma}")
-                ws.cell(row=r, column=c_pct, value=f'=IF({p}=0,"",{suma}/{p})')
-                for j in range(1, c_mov + 1):
-                    ws.cell(row=r, column=j).font, ws.cell(row=r, column=j).fill = Font(bold=True), claro
-            ws.freeze_panes = "B2"
-            ultima = r
-        else:
-            a = r
-            for reg in df.to_dict("records"):
-                fila(r, reg); r += 1
-            rangos_datos.append((a, r - 1))
-            ultima = r - 1
-            if tipo == "placa" and r > a:
-                total(r, "TOTAL PLACAS", [(a, r - 1)])
-                ultima = r
-            ws.freeze_panes = ws.cell(row=2, column=min(nk + 1, 4))
-            ult_col = c_mov
-            if tipo == "placa" and extra_placa is not None and len(extra_placa):
-                ex = extra_placa.set_index("Placa")
-                cols_ex = [c for c in extra_placa.columns if c != "Placa"]
-                ult_col = c_mov + len(cols_ex)
-                for j, c in enumerate(cols_ex, start=1):
-                    h = ws.cell(row=1, column=c_mov + j, value=c)
-                    h.font, h.fill, h.alignment = Font(bold=True, color="FFFFFF"), azul, Alignment(wrap_text=True, vertical="center", horizontal="center")
-                    texto = isinstance(ex[c].dropna().iloc[0], str) if ex[c].notna().any() else False
-                    ws.column_dimensions[col_l(c_mov + j)].width = 52 if texto else 19
-                for i, reg in enumerate(df.to_dict("records")):
-                    rr, pl = a + i, reg[claves[0]]
-                    sobre = reg["Estado"] == "Sobre ejecutado"
-                    for j, c in enumerate(cols_ex, start=1):
-                        if pl not in ex.index or (c in extra_solo_sobre and not sobre):
-                            continue
-                        v = ex.at[pl, c]
-                        if isinstance(v, str) and not v:
-                            continue
-                        if not isinstance(v, str) and pd.isna(v):
-                            continue
-                        cel = ws.cell(row=rr, column=c_mov + j, value=v)
-                        if not isinstance(v, str):
-                            cel.number_format, cel.alignment = _FMT_PESOS, Alignment(horizontal="right")
-                if r > a:                                    # total de las columnas de valor (SISPO y SAP)
-                    for j, c in enumerate(cols_ex, start=1):
-                        if c in ("Ejecutado SISPO", "Ejecutado SAP"):
-                            x = ws.cell(row=r, column=c_mov + j, value=f"=SUM({col_l(c_mov + j)}{a}:{col_l(c_mov + j)}{r - 1})")
-                            x.font, x.fill, x.number_format = Font(bold=True), claro, _FMT_PESOS
-            ws.auto_filter.ref = f"A1:{col_l(ult_col)}{max(a, r - 1)}"
-        # formato: pesos con rojo para negativos, barra de avance, color del estado
-        for fila_ in ws.iter_rows(min_row=2, max_row=ultima):
-            for c in fila_:
-                if c_pre <= c.column <= c_sal:
-                    c.number_format = _FMT_PESOS
-                    c.alignment = Alignment(horizontal="right")
-                elif c.column == c_pct:
-                    c.number_format = "0%"
-                elif c.column == c_mov:
-                    c.number_format = "#,##0"
-        for x, y in rangos_datos:
-            rg_s, rg_p, rg_e = f"{L_['sal']}{x}:{L_['sal']}{y}", f"{L_['pct']}{x}:{L_['pct']}{y}", f"{col_l(c_est)}{x}:{col_l(c_est)}{y}"
-            ws.conditional_formatting.add(rg_s, CellIsRule(operator="lessThan", formula=["0"], font=Font(color="C0392B", bold=True)))
-            ws.conditional_formatting.add(rg_p, DataBarRule(start_type="num", start_value=0, end_type="num", end_value=1.5, color="5B9BD5"))
-            for estado, color in _ESTADO_COLOR.items():
-                ws.conditional_formatting.add(rg_e, CellIsRule(operator="equal", formula=[f'"{estado}"'],
-                                                               fill=PatternFill(bgColor=color, fill_type="solid")))
-        anchos = {c_est: 26, c_mov: 13, c_sal: 19, c_pct: 20}
-        for j in range(1, c_mov + 1):
-            ws.column_dimensions[col_l(j)].width = anchos.get(j, 16.5 if j >= c_pre else (62 if claves[j - 1] == "Concepto de gasto" else
-                                                                                           (11 if claves[j - 1] in ("Placa", "N° interno") else 32)))
-    buf = BytesIO()
-    wb.save(buf)
-    return buf.getvalue()
-
-
-def hoja_resumen_mantenimiento(ws, titulo: str, subtitulo: str, meses: list[int], nombres: dict, orden: list, p, e, cfg: dict,
-                               origen: list[tuple[str, dict, str]], avisos: list[tuple[str, str]], indicadores: pd.DataFrame | None = None):
-    """Hoja «Resumen» del informe: 1) por sub-rubro, presupuesto del mes vs ejecución del mes y % (con color), más el presupuesto del
-    escenario completo; 2) de dónde sale la ejecución de Flota cada mes; 3) lo que hay que mirar; 4) indicadores de la reclasificación.
-    `p`/`e` = Series por (sub-rubro, mes) de `serie_subrubros`; `origen` = [(nombre, {mes: valor}, nota)]; `avisos` = [(texto, color)]
-    con color «ambar» o «gris»; el total de cada bloque y los % son fórmulas."""
-    from openpyxl.styles import Alignment, Font, PatternFill
-    from openpyxl.utils import get_column_letter as col_l
-    azul, claro = PatternFill("solid", fgColor="1F3A5F"), PatternFill("solid", fgColor="E8EEF7")
-    gris, verde = PatternFill("solid", fgColor="F2F2F2"), PatternFill("solid", fgColor="DDF3E4")
-    rojo, ambar = PatternFill("solid", fgColor="FADBD8"), PatternFill("solid", fgColor="FFF3CD")
-    M0 = "#,##0"
-    nm = len(meses)
-    ncol = max(1 + 3 * nm + 1, 4)
-
-    def hdr(r, textos):
-        for j, t in enumerate(textos, start=1):
-            c = ws.cell(row=r, column=j, value=t)
-            c.font, c.fill = Font(bold=True, color="FFFFFF"), azul
-            c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-        ws.row_dimensions[r].height = 32
-
-    ws.sheet_properties.tabColor = "2E7D32"
-    ws["A1"] = titulo
-    ws["A1"].font = Font(bold=True, size=16, color="1F3A5F")
-    ws["A2"] = subtitulo
-    ws["A2"].font = Font(italic=True, color="595959")
-    r = 4
-    ws.cell(row=r, column=1, value="1. Por sub-rubro: presupuesto del mes vs lo ejecutado en el mes").font = Font(bold=True, size=12)
-    r += 1
-    cab = ["Sub-rubro"]
-    for m in meses:
-        cab += [f"Presupuesto {MESES_NOMBRE[m - 1]}", f"Ejecución {MESES_NOMBRE[m - 1]}", f"% {MESES_NOMBRE[m - 1]}"]
-    cab += [f"Presupuesto {cfg.get('etiqueta', 'del escenario')} completo ({MESES_NOMBRE[cfg['meses'][0] - 1][:3]}–{MESES_NOMBRE[cfg['meses'][1] - 1][:3]})"]
-    hdr(r, cab)
-    r += 1
-    f0 = r
-    orden = sorted(orden, key=lambda k: -float(e[k].sum()) if k in e.index.get_level_values(0) else 0.0)
-    m0_, m1_ = cfg["meses"]
-    for k in orden:
-        ws.cell(row=r, column=1, value=nombres[k]).font = Font(bold=True)
-        for i, m in enumerate(meses):
-            c0 = 2 + 3 * i
-            pv, ev = float(p.get((k, m), 0.0)), float(e.get((k, m), 0.0))
-            ws.cell(row=r, column=c0, value=pv)
-            ws.cell(row=r, column=c0 + 1, value=ev)
-            a, b = col_l(c0), col_l(c0 + 1)
-            pc = ws.cell(row=r, column=c0 + 2, value=f'=IF({a}{r}=0,"",{b}{r}/{a}{r})')
-            pc.number_format = "0%"
-            pc.fill = rojo if (pv > 0 and ev / pv > 1) else (verde if pv > 0 else gris)
-        ws.cell(row=r, column=ncol, value=float(sum(p.get((k, m), 0.0) for m in range(m0_, m1_ + 1))))
-        for c in [2 + 3 * i for i in range(nm)] + [3 + 3 * i for i in range(nm)] + [ncol]:
-            ws.cell(row=r, column=c).number_format = M0
-        r += 1
-    ws.cell(row=r, column=1, value="TOTAL").font = Font(bold=True)
-    ws.cell(row=r, column=1).fill = claro
-    for c in [2 + 3 * i for i in range(nm)] + [3 + 3 * i for i in range(nm)] + [ncol]:
-        x = ws.cell(row=r, column=c, value=f"=SUM({col_l(c)}{f0}:{col_l(c)}{r - 1})")
-        x.font, x.number_format, x.fill = Font(bold=True), M0, claro
-    for i in range(nm):
-        c = 4 + 3 * i
-        a, b = col_l(c - 2), col_l(c - 1)
-        x = ws.cell(row=r, column=c, value=f'=IF({a}{r}=0,"",{b}{r}/{a}{r})')
-        x.number_format, x.font, x.fill = "0%", Font(bold=True), claro
-    r += 2
-    ws.cell(row=r, column=1, value="2. Flota y Equipo de transporte: de dónde sale la ejecución de cada mes").font = Font(bold=True, size=12)
-    r += 1
-    hdr(r, ["Origen", *[MESES_NOMBRE[m - 1].capitalize() for m in meses], "Detalle"])
-    r += 1
-    a0 = r
-    for nom, vals, nota in origen:
-        ws.cell(row=r, column=1, value=nom)
-        for j, m in enumerate(meses):
-            ws.cell(row=r, column=2 + j, value=float(vals.get(m, 0.0))).number_format = M0
-        ws.cell(row=r, column=2 + nm, value=nota).font = Font(italic=True, color="595959")
-        r += 1
-    ws.cell(row=r, column=1, value="Total Flota").font = Font(bold=True)
-    ws.cell(row=r, column=1).fill = claro
-    for j in range(nm):
-        x = ws.cell(row=r, column=2 + j, value=f"=SUM({col_l(2 + j)}{a0}:{col_l(2 + j)}{r - 1})")
-        x.font, x.number_format, x.fill = Font(bold=True), M0, claro
-    r += 2
-    if avisos:
-        ws.cell(row=r, column=1, value="3. Lo que hay que mirar").font = Font(bold=True, size=12)
-        r += 1
-        for texto, color in avisos:
-            c = ws.cell(row=r, column=1, value=texto)
-            c.fill, c.alignment = (ambar if color == "ambar" else gris), Alignment(wrap_text=True, vertical="top")
-            ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=ncol)
-            ws.row_dimensions[r].height = 36
-            r += 1
-        r += 1
-    if indicadores is not None and len(indicadores):
-        ws.cell(row=r, column=1, value="4. Reclasificación a OTROS (Flota)").font = Font(bold=True, size=12)
-        r += 1
-        hdr(r, ["Indicador", "Valor"])
-        r += 1
-        for ind, val in indicadores.itertuples(index=False):
-            ws.cell(row=r, column=1, value=ind)
-            c = ws.cell(row=r, column=2, value=val)
-            if isinstance(val, float):
-                c.number_format = _FMT_PESOS
-            if isinstance(val, str) and len(val) > 40:
-                ws.merge_cells(start_row=r, start_column=2, end_row=r, end_column=ncol)
-                c.alignment = Alignment(wrap_text=True, vertical="top")
-                ws.row_dimensions[r].height = 80
-            r += 1
-        r += 1
-    ws.column_dimensions["A"].width = 52
-    for j in range(2, ncol + 1):
-        ws.column_dimensions[col_l(j)].width = 19
-    ws.sheet_view.showGridLines = False
-    ws.freeze_panes = "B4"
 
 
 def exportar_excel(vistas_emp: dict, ts_mensual: pd.DataFrame, cfg: dict) -> bytes:
@@ -1689,7 +1427,6 @@ EMPRESAS_SIN_CONTENEDORES = ("ALSM",)                     # la ejecución de Man
 def es_contenedor(sub_rubro: pd.Series) -> pd.Series:
     """True donde el sub-rubro es de Contenedores."""
     return sub_rubro.fillna("").astype(str).map(norm_texto).str.contains("CONTENEDOR")
-
 
 
 FORMATO_DINERO = '_-* #,##0_-;\\-* #,##0_-;_-* "-"??_-;_-@_-'

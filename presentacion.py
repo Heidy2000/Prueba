@@ -1720,27 +1720,20 @@ def _diap_flota_placas(prs, base, leer, empresa, anio, mes, R):
                 f"{ml.capitalize()}: {len(sobre)} de {len(con_ej)} placas con ejecución superan su presupuesto · "
                 f"las 10 de mayor diferencia suman {_M(sum(float(x['ejecutado']) - float(x['presupuesto']) for x in top), True)}")
 
-    def concepto_principal(x):
-        h = x["hijos"]
-        h = h[h["ejecutado"] > 0].sort_values("ejecutado", ascending=False)
-        return (h.iloc[0]["concepto"], float(h.iloc[0]["ejecutado"])) if len(h) else ("", 0.0)
-
     pares = [(x["placa"], float(x["ejecutado"]) - float(x["presupuesto"])) for x in top]
     _barras_var(s, 450000, Y0, 6500000, 4650000, pares, titulo=f"Diferencia vs presupuesto (millones) · rojo: se pasó",
                 tam=11, bueno_si_sube=False)
     filas = []
     for x in top:
-        cn, cv = concepto_principal(x)
         d = float(x["ejecutado"]) - float(x["presupuesto"])
-        filas.append(dict(celdas=[x["placa"], _corto(str(x.get("tipo") or ""), 18), _num(float(x["presupuesto"]) / 1e6, dec=1),
-                                  _num(float(x["ejecutado"]) / 1e6, dec=1), _num(d / 1e6, dec=1),
-                                  f"{_corto(cn, 24)} ({_num(cv / 1e6, dec=1)})" if cn else ""],
+        filas.append(dict(celdas=[x["placa"], _corto(str(x.get("tipo") or ""), 30), _num(float(x["presupuesto"]) / 1e6, dec=1),
+                                  _num(float(x["ejecutado"]) / 1e6, dec=1), _num(d / 1e6, dec=1)],
                          rojo={4} if d > 1 else (), verde={4} if d < -1 else ()))
     filas.append(dict(celdas=["Total placas", "", _num(tot_p / 1e6, dec=1), _num(tot_e / 1e6, dec=1),
-                              _num((tot_e - tot_p) / 1e6, dec=1), ""], tipo="total"))
+                              _num((tot_e - tot_p) / 1e6, dec=1)], tipo="total"))
     alto = min(330000, int(4400000 / (len(filas) + 1)))
-    _tabla(s, 7100000, Y0, 10750000, ["PLACA", "TIPO", "PPTO M$", "EJEC. M$", "DIF. M$", "CONCEPTO PRINCIPAL (M$)"], filas,
-           [1.0, 1.5, .9, .9, .9, 3.0], alto_fila=alto, tam=10)
+    _tabla(s, 7100000, Y0, 10750000, ["PLACA", "TIPO", "PPTO M$", "EJEC. M$", "DIF. M$"], filas,
+           [1.2, 2.6, 1.0, 1.0, 1.0], alto_fila=alto, tam=10)
     _fila_tarjetas(s, Y0 + 4800000, [
         ("PLACAS CON EJECUCIÓN", _num(len(con_ej)), f"{len(sobre)} sobre presupuesto ({_pct(_div(len(sobre), len(con_ej)), 0)})",
          len(sobre) <= len(con_ej) / 2),
@@ -1750,10 +1743,8 @@ def _diap_flota_placas(prs, base, leer, empresa, anio, mes, R):
          if not sin_ppto else False),
     ], alto=950000, tam=18)
     p1 = top[0]
-    cn1, cv1 = concepto_principal(p1)
     txt = (f"{p1['placa']} es la placa con mayor diferencia: {_M(float(p1['ejecutado']))} ejecutados frente a "
-           f"{_M(float(p1['presupuesto']))} presupuestados ({_M(float(p1['ejecutado']) - float(p1['presupuesto']), True)})"
-           + (f", sobre todo por {cn1.lower()} ({_M(cv1)})" if cn1 else "") + ".")
+           f"{_M(float(p1['presupuesto']))} presupuestados ({_M(float(p1['ejecutado']) - float(p1['presupuesto']), True)}).")
     if len(top) > 1:
         txt += " Le siguen " + ", ".join(f"{x['placa']} ({_M(float(x['ejecutado']) - float(x['presupuesto']), True)})"
                                          for x in top[1:3]) + "."
@@ -1762,43 +1753,37 @@ def _diap_flota_placas(prs, base, leer, empresa, anio, mes, R):
     R["dest"].append(("Placas.", f"{len(sobre)} de {len(con_ej)} placas superan su presupuesto; la mayor diferencia es {p1['placa']} "
                                  f"({_M(float(p1['ejecutado']) - float(p1['presupuesto']), True)})."))
 
-    # 2) por concepto de gasto
-    ppc = v["por_placa_concepto"]
-    ppc = ppc[ppc["placa"] != L.SIN_PLACA]
-    pc = ppc.groupby("concepto")[["presupuesto", "ejecutado"]].sum()
-    pc = pc[(pc["presupuesto"] != 0) | (pc["ejecutado"] != 0)].sort_values("ejecutado", ascending=False)
-    if len(pc) >= 2:
-        pend = float(pc.loc[L.PENDIENTE, "ejecutado"]) if L.PENDIENTE in pc.index else 0.0
-        clasif = pc.drop(index=L.PENDIENTE, errors="ignore")
-        clasif = clasif if len(clasif) else pc
-        s2 = _clonar(prs, base, "Flota por concepto de gasto",
-                     f"{ml.capitalize()}: {_corto(clasif.index[0], 30).lower()} es el concepto de mayor ejecución "
-                     f"({_pct(_div(clasif['ejecutado'].iloc[0], pc['ejecutado'].sum()), 0)} de lo ejecutado en placas)")
-        g = pc.head(8)
-        _grafico(s2, 450000, Y0, 10600000, 4700000, [_corto(c, 20) for c in g.index],
-                 {"Presupuesto": (g["presupuesto"] / 1e6).tolist(), "Ejecución": (g["ejecutado"] / 1e6).tolist()},
-                 titulo="Presupuesto vs ejecución por concepto de gasto (millones)", formato="#,##0.0", resaltar_ultimo=False,
-                 tam=10, colores=(AZUL, NARANJA), desde_cero=True)
-        dif = (pc["ejecutado"] - pc["presupuesto"])
-        dif = dif[dif.abs() > 1e5]
-        top_d = pd.concat([dif.nlargest(4), dif.nsmallest(4)])
-        top_d = top_d[~top_d.index.duplicated()]
-        _barras_var(s2, 11200000, Y0, 6650000, 4700000, sorted(top_d.items(), key=lambda q: -q[1]),
-                    titulo="Diferencia vs presupuesto (millones)", tam=10, bueno_si_sube=False)
-        pasan = dif.drop(index=L.PENDIENTE, errors="ignore")
-        pasan = pasan[pasan > 0].sort_values(ascending=False)
-        txt2 = (f"En {ml}, {clasif.index[0].lower()} fue el concepto de mayor ejecución ({_M(clasif['ejecutado'].iloc[0])}"
-                + (f"; presupuesto {_M(clasif['presupuesto'].iloc[0])}" if clasif["presupuesto"].iloc[0] else "") + ").")
-        if pend > 1:
-            txt2 += (f" Atención: {_M(pend)} ({_pct(_div(pend, pc['ejecutado'].sum()), 0)} de lo ejecutado) está pendiente de "
-                     "clasificar por concepto; mientras tanto la comparación por concepto es parcial.")
-        if len(pasan):
-            txt2 += " Superan su presupuesto: " + ", ".join(f"{c.lower()} ({_M(x, True)})" for c, x in pasan.head(3).items()) + "."
-        sin_p = clasif[(clasif["presupuesto"] <= 0) & (clasif["ejecutado"] > 1)]
-        if len(sin_p):
-            txt2 += (f" Sin presupuesto en el mes: {', '.join(c.lower() for c in sin_p.index[:3])} "
-                     f"({_M(sin_p['ejecutado'].sum())}).")
+    # 2) las 5 referencias de mayor participación: la MISMA función de la pantalla (`L.referencias_top`) sobre los mismos movimientos
+    # (placas + gastos generales), así que el total y los % coinciden con los indicadores de Flota
+    mv = v["movimientos"]
+    mv = mv[mv["ambito"].isin([L.AMB_PLACAS, L.AMB_GEN])]
+    refs, tot_m, sin_ref = L.referencias_top(mv)
+    if len(refs) and tot_m > 1:
+        suma5 = float(refs["ejecutado"].sum())
+        r1 = refs.iloc[0]
+        s2 = _clonar(prs, base, "Flota por referencia",
+                     f"{ml.capitalize()}: las {len(refs)} referencias de mayor participación suman {_pct(_div(suma5, tot_m), 0)} "
+                     "de lo ejecutado en mantenimiento")
+        _grafico(s2, 450000, Y0, 6500000, 4700000, [str(c) for c in refs["referencia"]],
+                 {"Ejecución": (refs["ejecutado"] / 1e6).tolist()}, titulo="Valor ejecutado por referencia (millones; código de referencia)", formato="#,##0.0",
+                 resaltar_ultimo=False, tam=10, colores=(AZUL,), desde_cero=True)
+        filas2 = [dict(celdas=[str(r.referencia), str(r.articulo), _num(float(r.ejecutado) / 1e6, dec=1),
+                               _pct(float(r.participacion), 1), _num(int(r.movimientos))]) for r in refs.itertuples()]
+        resto = tot_m - suma5
+        filas2.append(dict(celdas=["", "Otras referencias y sin referencia", _num(resto / 1e6, dec=1), _pct(_div(resto, tot_m), 1), ""], tipo="sub"))
+        filas2.append(dict(celdas=["", "Total mantenimiento", _num(tot_m / 1e6, dec=1), _pct(1.0, 1), _num(len(mv))], tipo="total"))
+        alto2 = min(380000, int(4600000 / (len(filas2) + 1)))
+        _tabla(s2, 7100000, Y0, 10750000, ["REFERENCIA", "ARTÍCULO", "EJEC. M$", "% DEL TOTAL", "MOV."], filas2,
+               [1.3, 4.7, 1.0, 1.1, .8], alto_fila=alto2, tam=10)
+        txt2 = (f"En {ml}, la referencia {r1['referencia']} ({r1['articulo']}) fue la de mayor participación: "
+                f"{_M(float(r1['ejecutado']))}, el {_pct(float(r1['participacion']), 1)} del total ejecutado en mantenimiento ({_M(tot_m)}). "
+                f"Las {len(refs)} referencias suman {_M(suma5)} ({_pct(_div(suma5, tot_m), 0)}).")
+        if sin_ref > 1:
+            txt2 += (f" {_M(sin_ref)} ({_pct(_div(sin_ref, tot_m), 0)}) son movimientos sin referencia (SAP sin detalle de SISPO): "
+                     "cuentan en el total, pero no en ninguna referencia.")
         _texto(s2, 1300000, Y0 + 4950000, 13500000, 1400000, [txt2], tam=15)
+        R["dest"].append(("Referencias.", f"{r1['referencia']} ({r1['articulo']}) es la de mayor participación: "
+                                          f"{_pct(float(r1['participacion']), 1)} de lo ejecutado en mantenimiento."))
     return None
 
 

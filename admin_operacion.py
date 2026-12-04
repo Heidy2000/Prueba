@@ -130,7 +130,7 @@ def _cargar_mantenimiento_operaciones(ctx):
                         operaciones.admin_presupuesto(ctx, e)
     with s4:
         if s4.open:
-            st.caption("Reclasificación de movimientos pendientes, reglas y descargas de control de Mantenimiento (se calcula al abrir esta pestaña).")
+            st.caption("Validaciones, estado de cargas y descargas de control de Mantenimiento (se calcula al abrir esta pestaña).")
             mod_mantenimiento.admin_revision_tecnica(ctx)
     with s5:
         if s5.open:

@@ -1,8 +1,6 @@
 """
 Módulo Mantenimiento: presupuesto vs ejecución · Flota y Equipo de transporte, Tecnomecánica/SOAT y Contenedores
 """
-import math
-import re
 import traceback
 from html import escape
 from types import SimpleNamespace
@@ -62,13 +60,10 @@ MIGRACIONES = {"mtto_ppto_ts": {"version": "TEXT DEFAULT ''"},
                "mtto_sispo_reemplazados": {"cuenta": "TEXT DEFAULT 'FLOTA Y EQUIPO DE TR'", "sub_rubro": "TEXT DEFAULT ''",
                                            "sub_rubro_sap": "TEXT DEFAULT ''"}}
 ESTADOS = ["Sobre ejecutado", "Presupuesto agotado", "Dentro del presupuesto", "Sin presupuesto asignado",
-           "Sin ejecución", "Pendiente de clasificación"]
-AUTO = "(clasificación automática)"
-AUTO_PLACA = "(placa automática)"
+           "Sin ejecución"]
 TODAS = "Consolidado"                  # opción del selector de compañía
 TODAS_PLACAS = "Todas las placas"      # opción del selector global de placa
 MAX_MOV_ARBOL = 2500                   # por encima, el árbol no incrusta los movimientos (se ven en la tabla de auditoría)
-PAGINA = 200                           # filas por página en la reclasificación
 
 
 # ================================================================== datos
@@ -361,8 +356,8 @@ def _tabla_movimientos(mov: pd.DataFrame, clave: str, archivo: str, vehiculo: bo
     cols = [c for c in ["empresa", "fecha", "mes", "tercero", "texto", "documento", "codigo_articulo", "cantidad", "cuenta_nombre",
                         "cc_nombre", "sub_rubro_sap", "valor", "llave"] if c in mov.columns]
     if vehiculo:
-        cols = [c for c in ["ambito", "placa", "placa_detectada", "numero_interno_texto", "placa_metodo", "placa_validacion", "placa_estado", "concepto", "origen", "confianza",
-                            "concepto_sugerido"] if c in mov.columns] + cols
+        cols = [c for c in ["ambito", "placa", "placa_detectada", "numero_interno_texto", "placa_metodo", "placa_validacion", "placa_estado"]
+                if c in mov.columns] + cols
     buscar = st.text_input("Buscar", placeholder="Compañía, proveedor, texto, documento, placa, concepto…",
                            label_visibility="collapsed", key=f"mt_buscar_{clave}")
     vista = mov[cols].copy()
@@ -378,9 +373,9 @@ def _tabla_movimientos(mov: pd.DataFrame, clave: str, archivo: str, vehiculo: bo
         "empresa": "Compañía",
         "fecha": st.column_config.DateColumn("Fecha", format="DD/MM/YYYY"),
         "ambito": "Ámbito", "placa": "Placa (final)", "placa_detectada": "Placa detectada en el texto",
-        "placa_estado": "Identificación de placa", "concepto": "Concepto",
+        "placa_estado": "Identificación de placa",
         "numero_interno_texto": "N° interno identificado", "placa_metodo": "Método de identificación",
-        "placa_validacion": "Validación placa / N° interno", "origen": "Clasificado por", "confianza": "Confianza", "concepto_sugerido": "Sugerido (confianza baja)",
+        "placa_validacion": "Validación placa / N° interno",
         "tercero": "Proveedor / tercero", "texto": st.column_config.TextColumn("Texto original", width="large"),
         "documento": "Documento", "cuenta_nombre": "Cuenta", "cc_nombre": "Centro de coste",
         "sub_rubro_sap": "Sub-rubro (SAP)", "valor": st.column_config.NumberColumn("Valor", format="accounting"),
@@ -399,8 +394,7 @@ def _auditoria(S, m: pd.DataFrame, clave: str, archivo: str):
         if m.empty:
             st.info("No hay movimientos con estos filtros.")
             return
-        st.caption("Estos son los movimientos que componen la ejecución mostrada arriba (misma compañía, placa y concepto). "
-                   "Para cambiar su concepto o placa, o eliminarlos, usa «Reclasificación de movimientos» más abajo.")
+        st.caption("Estos son los movimientos que componen la ejecución mostrada arriba (misma compañía y placa).")
         _tabla_movimientos(m, clave, archivo, vehiculo=True)
 
 
@@ -558,11 +552,6 @@ def _bloque(cabeza: str, hijos: list[str], abierto: bool) -> str:
     return f'<details{" open" if abierto else ""}><summary>{cabeza}</summary>{"".join(hijos)}</details>'
 
 
-def _orig_distinto(orig, concepto) -> str:
-    orig = str(orig or "")
-    return orig if orig and L.norm_texto(orig) != L.norm_texto(concepto) else ""
-
-
 def _filas_mov(mv: pd.DataFrame, nivel: int, multi: bool, ver_placa: bool = False) -> list[str]:
     """Renglones de movimientos (fecha · documento · proveedor, y debajo el texto original). El valor va en la columna
     «Ejecutado», así la suma de los renglones es la ejecución del padre."""
@@ -623,12 +612,6 @@ def _agrupar(mv: pd.DataFrame, claves: list[str]) -> dict:
     return {k if isinstance(k, tuple) else (k,): g for k, g in mv.groupby(claves, sort=False)}
 
 
-def _limpiar_multi(key: str, opciones):
-    """Quita de un multiselect las opciones que ya no existen (por ejemplo, al cambiar de escenario)."""
-    if key in st.session_state:
-        st.session_state[key] = [x for x in st.session_state[key] if x in set(opciones)]
-
-
 def _totales(nodos: list[dict]):
     return (sum(n["presupuesto"] for n in nodos), sum(n["ejecutado"] for n in nodos), int(sum(n["movimientos"] for n in nodos)))
 
@@ -649,36 +632,27 @@ def _bloque_otras(S, otras: list, nivel: int, hijos: list[str]) -> str:
     return _bloque(_fila(SIN_EJEC, _celdas(t), nivel, _tags(_pl(len(otras), "placa"))), hijos, abierto)
 
 
-def _bloques_placa(S, nodos, grupos: dict, embebe: bool, nivel0: int, abrir: set, con_ppto_mes: bool, con_tipo: bool = True,
-                   agrupar: bool = True) -> list[str]:
-    """Bloques placa -> concepto -> movimientos (y, en Tecnomecánica/SOAT, el presupuesto mensual de cada concepto).
-    `nivel0` es la sangría de la placa: 0 si es el primer nivel, 1 si cuelga de un tipo o de un grupo.
+def _bloques_placa(S, nodos, grupos: dict, embebe: bool, nivel0: int, abrir: set, con_tipo: bool = True, agrupar: bool = True) -> list[str]:
+    """Bloques placa -> movimientos. `nivel0` es la sangría de la placa: 0 si es el primer nivel, 1 si cuelga de un tipo o de un grupo.
     Las placas sin ejecución se reúnen al final en «Otras placas sin ejecución» (con el total de su presupuesto)."""
     if agrupar:
         otras = [n for n in nodos if _sin_ejec(n)]
         activas = [n for n in nodos if not _sin_ejec(n)]
-        if otras and activas:          # si TODAS las placas están sin ejecución no hace falta un nivel extra: ya están bajo su concepto
-            hijos_o = _bloques_placa(S, otras, grupos, embebe, nivel0 + 1, abrir, con_ppto_mes, con_tipo, agrupar=False)
-            return (_bloques_placa(S, activas, grupos, embebe, nivel0, abrir, con_ppto_mes, con_tipo, agrupar=False)
-                    + [_bloque_otras(S, otras, nivel0, hijos_o)])
+        if otras and activas:          # si TODAS las placas están sin ejecución no hace falta un nivel extra
+            hijos_o = _bloques_placa(S, otras, grupos, embebe, nivel0 + 1, abrir, con_tipo, agrupar=False)
+            return _bloques_placa(S, activas, grupos, embebe, nivel0, abrir, con_tipo, agrupar=False) + [_bloque_otras(S, otras, nivel0, hijos_o)]
     bloques = []
     for n in nodos:
-        h = n["hijos"]
-        hijos = []
-        for r in h.to_dict("records"):
-            nietos = _filas_ppto_mes(S, n["placa"], r["concepto"], nivel0 + 2) if con_ppto_mes else []
-            if embebe:
-                nietos += _filas_mov(grupos.get((n["placa"], r["concepto"])), nivel0 + 2, S.multi)
-            cab = _fila(r["concepto"], _celdas(r), nivel0 + 1, "", _orig_distinto(r.get("texto_original"), r["concepto"]))
-            hijos.append(_bloque(cab, nietos, (nivel0 + 1) in abrir))
+        hijos = _filas_mov(grupos.get((n["placa"],)), nivel0 + 1, S.multi) if embebe else []
         interno = str(n.get("numero_interno") or "")
         etiqueta = _tags(str(n.get("tipo") or "")[:36] if con_tipo else "", f"N° interno {interno}" if interno and not con_tipo else "",
-                         S.emp_placa.get(n["placa"]) if S.multi else "", _pl(len(h), "concepto") if len(h) else "")
+                         S.emp_placa.get(n["placa"]) if S.multi else "", _pl(int(n["movimientos"]), "movimiento") if n["movimientos"] else "")
         bloques.append(_bloque(_fila(n["placa"], _celdas(n), nivel0, etiqueta), hijos, nivel0 in abrir))
     return bloques
 
 
 SIN_CONCEPTO = "Sin concepto presupuestal"
+GENERALES = "Gastos generales (sin placa)"
 
 
 def _categoria_placa(S, n: dict) -> str:
@@ -690,8 +664,8 @@ def _categoria_placa(S, n: dict) -> str:
 
 
 def _categorias(S, nodos: list[dict], generales: pd.DataFrame | None) -> list[dict]:
-    """Conceptos presupuestales de Flota y Equipo de transporte, en orden alfabético («Sin concepto presupuestal» al final).
-    Los de vehículo traen sus placas (`nodos`); los generales (sin placa) no tienen placas: sus movimientos cuelgan de ellos."""
+    """Tipos de vehículo de Flota y Equipo de transporte (la descripción del archivo de presupuesto), en orden alfabético
+    («Sin concepto presupuestal» al final), con sus placas (`nodos`). Los gastos generales (sin placa) van en UNA sola fila."""
     por: dict[str, list] = {}
     for n in nodos:
         por.setdefault(_categoria_placa(S, n), []).append(n)
@@ -699,9 +673,8 @@ def _categorias(S, nodos: list[dict], generales: pd.DataFrame | None) -> list[di
                  presupuesto=float(sum(n["presupuesto"] for n in v)), ejecutado=float(sum(n["ejecutado"] for n in v)),
                  movimientos=int(sum(n["movimientos"] for n in v)), texto_original="") for k, v in por.items()]
     if generales is not None and len(generales):
-        cats += [dict(nombre=r["concepto"], nodos=[], general=True, placas=0, presupuesto=float(r["presupuesto"]),
-                      ejecutado=float(r["ejecutado"]), movimientos=int(r["movimientos"]), texto_original=str(r.get("texto_original") or ""))
-                 for r in generales.to_dict("records")]
+        cats.append(dict(nombre=GENERALES, nodos=[], general=True, placas=0, presupuesto=float(generales["presupuesto"].sum()),
+                         ejecutado=float(generales["ejecutado"].sum()), movimientos=int(generales["movimientos"].sum()), texto_original=""))
     return sorted(cats, key=lambda c: (c["nombre"] == SIN_CONCEPTO, c["nombre"]))
 
 
@@ -762,481 +735,7 @@ def _html_grupos_ts(S, bloques: list[tuple], mov_amb: pd.DataFrame, abrir: set, 
     return _cierre(filas, tp, te, tm)
 
 
-def _html_concepto(S, filas_c: pd.DataFrame, mov_amb: pd.DataFrame, abrir: set, titulo: str) -> str:
-    """Árbol concepto de gasto -> movimientos (sin nivel de placa: la placa de cada movimiento va como etiqueta). El valor de cada
-    movimiento va en «Ejecutado», así que la suma de los renglones es la ejecución del concepto."""
-    grupos = _agrupar(mov_amb, ["concepto"])
-    embebe = len(mov_amb) <= MAX_MOV_ARBOL
-    filas = [_encabezado_arbol(titulo)]
-    for c in filas_c.to_dict("records"):
-        hijos = _filas_mov(grupos.get((c["concepto"],)), 1, S.multi, ver_placa=True) if embebe else []
-        etiqueta = _tags(_pl(c["movimientos"], "movimiento") if c["movimientos"] else "")
-        filas.append(_bloque(_fila(c["concepto"], _celdas(c), 0, etiqueta, _orig_distinto(c.get("texto_original"), c["concepto"])),
-                             hijos, 0 in abrir))
-    return _cierre(filas, filas_c["presupuesto"].sum(), filas_c["ejecutado"].sum(), int(filas_c["movimientos"].sum()))
-
-
-def _html_generales(S, g: pd.DataFrame, mov_gen: pd.DataFrame, abrir: set) -> str:
-    """Árbol concepto general -> movimientos."""
-    grupos = _agrupar(mov_gen, ["concepto"])
-    embebe = len(mov_gen) <= MAX_MOV_ARBOL
-    filas = [_encabezado_arbol("Concepto general / movimiento")]
-    for r in g.to_dict("records"):
-        hijos = _filas_mov(grupos.get((r["concepto"],)), 1, S.multi, ver_placa=True) if embebe else []
-        etiqueta = _tags(_pl(r["movimientos"], "movimiento") if r["movimientos"] else "")
-        filas.append(_bloque(_fila(r["concepto"], _celdas(r), 0, etiqueta, str(r.get("texto_original") or "")), hijos, 0 in abrir))
-    return _cierre(filas, g["presupuesto"].sum(), g["ejecutado"].sum(), int(g["movimientos"].sum()))
-
-
 # ================================================================== reasignar y eliminar movimientos
-
-
-
-
-def _sin_prefijo(empresa: str, llave: str) -> str:
-    return llave[len(empresa) + 1:] if llave.startswith(empresa + "|") else llave
-
-
-def _registrar_log(ctx, log: list[dict], ahora_txt: str):
-    if log:
-        insertar_por_lotes(ctx, "mtto_clasif_log(empresa, fecha, usuario, llave, texto, valor, concepto_antes, "
-                                 "concepto_despues, placa_antes, placa_despues, accion, motivo)",
-                            [(g["empresa"], ahora_txt, ctx.usuario, g["llave"], g["texto"], float(g["valor"]), g["concepto_antes"],
-                              g["concepto_despues"], g["placa_antes"], g["placa_despues"], g["accion"], g.get("motivo", ""))
-                             for g in log], lote=70)
-
-
-def _guardar_overrides(ctx, filas: list[dict], quitar: list[tuple], log: list[dict] | None = None):
-    """Guarda reasignaciones manuales y deja el rastro. Cada fila: empresa, llave, concepto ('' = el automático), placa
-    ('' = la detectada), texto_tipo (para aprender), tercero. `quitar`: lista de (empresa, llave) que vuelven a automático.
-    Una reasignación nueva REEMPLAZA la anterior del mismo movimiento (una sola fila por movimiento): no se duplica nada."""
-    exigir_admin(ctx)
-    por_empresa: dict[str, set] = {}
-    for f in filas:
-        por_empresa.setdefault(f["empresa"], set()).add(f["llave"])
-    for e, ll in quitar:
-        por_empresa.setdefault(e, set()).add(ll)
-    for e, llaves in por_empresa.items():
-        todas = sorted(llaves | {_sin_prefijo(e, x) for x in llaves})      # también la forma antigua, sin compañía
-        for i in range(0, len(todas), 200):
-            parte = todas[i:i + 200]
-            ctx.con.execute("DELETE FROM mtto_clasif_manual WHERE empresa=? AND origen='Manual' AND llave IN ("
-                            + ",".join("?" * len(parte)) + ")", (e, *parte))
-    ahora_txt = ahora().strftime("%Y-%m-%d %H:%M")
-    if filas:
-        insertar_por_lotes(ctx, "mtto_clasif_manual(empresa, llave, concepto, texto_tipo, tercero, origen, usuario, fecha, placa)",
-                            [(f["empresa"], f["llave"], f["concepto"], f["texto_tipo"], L.norm_texto(f["tercero"]), "Manual",
-                              ctx.usuario, ahora_txt, f["placa"]) for f in filas], lote=100)
-    _registrar_log(ctx, log or [], ahora_txt)
-    ctx.con.commit()
-    ctx.registrar_carga(ctx.usuario, "Reasignación mantenimiento", "pantalla",
-                        f"{len(filas)} reasignados, {len(quitar)} devueltos a automático")
-
-
-def _excluir(ctx, filas: list[dict], motivo: str):
-    """Elimina movimientos de la vista SIN borrarlos de la ejecución: quedan en mtto_excluidos (con su texto, valor y
-    motivo) y en el historial. Como se excluyen por su llave, no reaparecen cuando se vuelva a cargar la ejecución."""
-    exigir_admin(ctx)
-    ahora_txt = ahora().strftime("%Y-%m-%d %H:%M")
-    por_empresa: dict[str, list] = {}
-    for f in filas:
-        por_empresa.setdefault(f["empresa"], []).append(f["llave"])
-    for e, llaves in por_empresa.items():
-        for i in range(0, len(llaves), 200):
-            parte = llaves[i:i + 200]
-            ctx.con.execute("DELETE FROM mtto_excluidos WHERE empresa=? AND llave IN (" + ",".join("?" * len(parte)) + ")",
-                            (e, *parte))
-    insertar_por_lotes(ctx, "mtto_excluidos(empresa, llave, fecha_mov, documento, tercero, texto, valor, concepto, placa, "
-                             "motivo, usuario, fecha)",
-                        [(f["empresa"], f["llave"], str(f["fecha"])[:10], str(f["documento"] or ""), str(f["tercero"] or ""),
-                          str(f["texto"] or "")[:500], float(f["valor"]), f["concepto"], f["placa"], motivo, ctx.usuario, ahora_txt)
-                         for f in filas], lote=60)
-    _registrar_log(ctx, [dict(empresa=f["empresa"], llave=f["llave"], texto=str(f["texto"] or "")[:300], valor=f["valor"],
-                              concepto_antes=f["concepto"], concepto_despues="(eliminado)", placa_antes=f["placa"],
-                              placa_despues="(eliminado)", accion="Eliminada", motivo=motivo) for f in filas], ahora_txt)
-    ctx.con.commit()
-    ctx.registrar_carga(ctx.usuario, "Eliminación movimientos mantenimiento", "pantalla",
-                        f"{len(filas)} movimientos por {E.pesos(sum(float(f['valor']) for f in filas))}. {motivo}"[:250])
-
-
-def _restaurar(ctx, filas: list[dict]):
-    exigir_admin(ctx)
-    ahora_txt = ahora().strftime("%Y-%m-%d %H:%M")
-    por_empresa: dict[str, list] = {}
-    for f in filas:
-        por_empresa.setdefault(f["empresa"], []).append(f["llave"])
-    for e, llaves in por_empresa.items():
-        for i in range(0, len(llaves), 200):
-            parte = llaves[i:i + 200]
-            ctx.con.execute("DELETE FROM mtto_excluidos WHERE empresa=? AND llave IN (" + ",".join("?" * len(parte)) + ")",
-                            (e, *parte))
-    _registrar_log(ctx, [dict(empresa=f["empresa"], llave=f["llave"], texto=str(f["texto"] or "")[:300], valor=f["valor"],
-                              concepto_antes="(eliminado)", concepto_despues=f["concepto"], placa_antes="(eliminado)",
-                              placa_despues=f["placa"], accion="Restaurada", motivo="") for f in filas], ahora_txt)
-    ctx.con.commit()
-    ctx.registrar_carga(ctx.usuario, "Restauración movimientos mantenimiento", "pantalla", f"{len(filas)} movimientos")
-
-
-def _panel_eliminar(S):
-    """Confirmación de la eliminación: muestra qué se va a eliminar, pide el motivo y solo entonces actúa."""
-    pend = st.session_state.get("mt_del_pend")
-    if not pend:
-        return
-    d = pd.DataFrame(pend)
-    st.warning(f"Vas a eliminar **{len(d)}** movimientos por **{E.pesos(d['valor'].sum())}**. Dejarán de contar en el "
-               "presupuesto vs ejecución y en el Excel, y no reaparecerán al cargar la ejecución de nuevo. La ejecución cargada no "
-               "se borra: puedes restaurarlos en «Estado → Eliminados». Queda registro con tu usuario, fecha y motivo.",
-               icon=":material/delete:")
-    st.dataframe(d[["empresa", "fecha", "documento", "tercero", "texto", "valor"]], hide_index=True, width="stretch", height=200,
-                 column_config={"empresa": "Compañía", "texto": st.column_config.TextColumn("Texto original", width="large"),
-                                "valor": st.column_config.NumberColumn("Valor", format="accounting")})
-    motivo = st.text_input("Motivo de la eliminación", placeholder="Ej.: movimiento duplicado, no corresponde a flota…",
-                           key="mt_del_motivo")
-    b1, b2 = st.columns(2)
-    if b1.button("Sí, eliminar estos movimientos", icon=":material/delete:", key="mt_del_ok"):
-        _excluir(S.ctx, pend, (motivo or "").strip())
-        st.session_state.pop("mt_del_pend", None)
-        st.success(f"{len(pend)} movimientos eliminados.")
-        st.rerun()
-    if b2.button("Cancelar", key="mt_del_cancel"):
-        st.session_state.pop("mt_del_pend", None)
-        st.rerun()
-
-
-def _vista_eliminados(S, f_emp: str, buscar: str):
-    ex = S.excluidos
-    if f_emp != "Todas":
-        ex = ex[ex["empresa"] == f_emp]
-    if buscar:
-        ex = ex[ex.astype(str).apply(lambda c: c.str.contains(buscar, case=False, regex=False)).any(axis=1)]
-    if ex.empty:
-        st.info("No hay movimientos eliminados con estos filtros.")
-        return
-    st.caption(f"{len(ex)} movimientos eliminados por {E.pesos(ex['valor'].sum())}. Siguen en la ejecución cargada, pero no cuentan.")
-    t = ex[["empresa", "fecha_mov", "documento", "tercero", "texto", "valor", "concepto", "placa", "motivo", "usuario", "fecha",
-            "llave"]].reset_index(drop=True)
-    t["restaurar"] = False
-    cfg = {"empresa": "Compañía", "fecha_mov": "Fecha movimiento", "texto": st.column_config.TextColumn("Texto original", width="large"),
-           "valor": st.column_config.NumberColumn("Valor", format="accounting"), "concepto": "Concepto (antes)",
-           "placa": "Placa (antes)", "usuario": "Eliminado por", "fecha": "Fecha eliminación", "llave": "ID del movimiento",
-           "restaurar": st.column_config.CheckboxColumn("Restaurar")}
-    if not S.es_admin:
-        st.dataframe(t.drop(columns="restaurar"), hide_index=True, width="stretch", height=360, column_config=cfg)
-        return
-    ed = st.data_editor(t, hide_index=True, width="stretch", height=360, key=f"mt_rc_ex_{f_emp}_{buscar}", column_config=cfg,
-                        disabled=[c for c in t.columns if c != "restaurar"])
-    marcados = ed[ed["restaurar"]]
-    if st.button(f"Restaurar {len(marcados)} movimientos", icon=":material/restore:", key="mt_rc_restaurar",
-                 disabled=marcados.empty):
-        _restaurar(S.ctx, [dict(empresa=r.empresa, llave=r.llave, texto=r.texto, valor=r.valor, concepto=r.concepto, placa=r.placa)
-                           for r in marcados.itertuples()])
-        st.success(f"{len(marcados)} movimientos restaurados.")
-        st.rerun()
-
-
-def _reclasificacion(S):
-    if not S.es_admin:
-        return
-    """TODOS los movimientos de ambas compañías (clasificados o pendientes), con filtros y paginación. El administrador
-    cambia concepto y placa, o elimina con confirmación. Nada se borra de la ejecución cargada."""
-    with st.expander("Reclasificación de movimientos · todas las compañías", icon=":material/edit_note:",
-                     expanded=bool(st.session_state.get("mt_del_pend"))):
-        st.caption(f"Todos los movimientos de {' y '.join(EMPRESAS)} con el **{S.escenario}** {S.hasta}, clasificados o pendientes. "
-                   "Cada uno muestra su compañía, placa, concepto, texto original y clasificación (Placas / Generales / "
-                   "Tecnomecánica / SOAT). "
-                   + ("Cambia el **concepto** (eso define la clasificación) y/o la **placa**, o marca **Eliminar**. El texto original "
-                      f"nunca se modifica. «{AUTO}» y «{AUTO_PLACA}» deshacen un cambio." if S.es_admin
-                      else "Solo el administrador puede modificarlos."))
-        _panel_eliminar(S)
-        c1, c2, c3 = st.columns([1, 1, 1.3])
-        f_emp = c1.selectbox("Compañía", ["Todas", *EMPRESAS], key="mt_rc_emp")
-        f_grupo = c2.selectbox("Clasificación", ["Todas", "Placas", "Generales", "Tecnomecánica", "SOAT", "Pendiente"], key="mt_rc_grupo")
-        f_est = c3.selectbox("Estado", ["Todos", "Pendientes de clasificar", "Reclasificados a mano", "Con placa a mano", "Eliminados"],
-                             key="mt_rc_estado")
-        c4, c5 = st.columns([1, 2])
-        placas_op = ["Todas", *S.placas_edit, L.SIN_PLACA]
-        f_placa = c4.selectbox("Placa", placas_op, key="mt_rc_placa")
-        presentes = sorted(set(S.mov_todos["concepto"]) | set(S.catalogo))
-        f_conc = c5.selectbox("Concepto", ["Todos", *presentes], key="mt_rc_concepto")
-        buscar = st.text_input("Buscar", placeholder="Compañía, placa, concepto, proveedor, descripción, documento…",
-                               key="mt_rc_buscar", label_visibility="collapsed")
-        limitar = bool(S.placa) and st.checkbox(f"Limitar a la placa {S.placa} (filtro global de arriba)", value=True, key="mt_rc_global")
-        if f_est == "Eliminados":
-            _vista_eliminados(S, f_emp, buscar)
-            return
-        v = S.mov_todos
-        if f_emp != "Todas":
-            v = v[v["empresa"] == f_emp]
-        if f_grupo != "Todas":
-            v = v[v["grupo"] == f_grupo]
-        if f_placa != "Todas":
-            v = v[v["placa"] == f_placa]
-        if limitar:
-            v = v[v["placa"] == S.placa]
-        if f_conc != "Todos":
-            v = v[v["concepto"] == f_conc]
-        if f_est == "Pendientes de clasificar":
-            v = v[v["concepto"] == L.PENDIENTE]
-        elif f_est == "Reclasificados a mano":
-            v = v[v["origen"] == "Manual"]
-        elif f_est == "Con placa a mano":
-            v = v[v["placa_estado"] == "Asignada a mano"]
-        if buscar:
-            v = v[v[["empresa", "placa", "concepto", "tercero", "texto", "documento"]].astype(str).apply(
-                lambda c: c.str.contains(buscar, case=False, regex=False)).any(axis=1)]
-        v = v.sort_values(["fecha", "valor"], ascending=False)
-        n = len(v)
-        paginas = max(1, math.ceil(n / PAGINA))
-        try:                                            # el valor guardado puede llegar como texto (p. ej. "2"); se normaliza a entero
-            pag_ant = int(st.session_state.get("mt_rc_pag", 1))
-        except (TypeError, ValueError):
-            pag_ant = 1
-        st.session_state["mt_rc_pag"] = pag_ant if 1 <= pag_ant <= paginas else 1
-        pag = 1 if paginas == 1 else int(st.selectbox("Página", list(range(1, paginas + 1)), key="mt_rc_pag",
-                                                      format_func=lambda i: f"Página {i} de {paginas}"))
-        st.html(f'<p class="nf-card-s">{n:,} movimientos · total '.replace(",", ".")
-                + f'<b style="color:{E.TEXTO}">{E.pesos(v["valor"].sum())}</b>'
-                + (f" · mostrando {PAGINA} por página" if paginas > 1 else "") + "</p>")
-        if v.empty:
-            st.info("No hay movimientos con estos filtros.")
-            return
-        page = v.iloc[(pag - 1) * PAGINA: pag * PAGINA]
-        base = page[["llave", "empresa", "fecha", "documento", "tercero", "texto", "valor", "grupo", "concepto", "placa",
-                     "placa_detectada", "origen"]].reset_index(drop=True)
-        base["fecha"] = pd.to_datetime(base["fecha"], errors="coerce")
-        cfg_cols = {"empresa": "Compañía", "fecha": st.column_config.DateColumn("Fecha", format="DD/MM/YYYY"),
-                    "texto": st.column_config.TextColumn("Texto original", width="large"), "tercero": "Proveedor",
-                    "documento": "Documento", "valor": st.column_config.NumberColumn("Valor", format="accounting"),
-                    "grupo": "Clasificación", "origen": "Clasificado por", "llave": "ID del movimiento",
-                    "placa_detectada": "Placa detectada en el texto"}
-        if not S.es_admin:
-            st.dataframe(base, hide_index=True, width="stretch", height=420, column_config=cfg_cols,
-                         column_order=["empresa", "fecha", "documento", "tercero", "texto", "valor", "grupo", "concepto", "placa",
-                                       "origen", "llave"])
-            return
-        op_placa = [AUTO_PLACA, *sorted(set(S.placas_edit) | set(base["placa"]) | {L.SIN_PLACA})]
-        op_conc = list(dict.fromkeys([AUTO, L.PENDIENTE, *S.catalogo, *base["concepto"]]))
-        ed_base = base.assign(eliminar=False)
-        ed = st.data_editor(
-            ed_base, hide_index=True, width="stretch", height=440, key=f"mt_rc_ed_{f_emp}_{f_grupo}_{f_est}_{f_placa}_{f_conc}_{buscar}_{pag}",
-            disabled=["llave", "empresa", "fecha", "documento", "tercero", "texto", "valor", "grupo", "placa_detectada", "origen"],
-            column_order=["empresa", "fecha", "documento", "tercero", "texto", "valor", "grupo", "concepto", "placa", "origen",
-                          "eliminar"],
-            column_config={**cfg_cols,
-                           "concepto": st.column_config.SelectboxColumn("Concepto asignado", options=op_conc, width="large"),
-                           "placa": st.column_config.SelectboxColumn("Placa", options=op_placa),
-                           "eliminar": st.column_config.CheckboxColumn("Eliminar")})
-        cambios = ed_base.index[(ed["concepto"] != ed_base["concepto"]) | (ed["placa"] != ed_base["placa"])]
-        marcados = ed_base.index[ed["eliminar"]]
-        aprender = st.checkbox("Aprender de estos cambios: aplicar el mismo concepto a otros movimientos con el mismo texto y proveedor",
-                               value=True, key="mt_rc_aprender",
-                               help="Desmárcalo si el cambio es un caso puntual (por ejemplo, un servicio recurrente que esta vez "
-                                    "corresponde a otra placa). La reasignación de este movimiento se guarda igual.")
-        b1, b2 = st.columns([1, 1])
-        guardar = b1.button(f"Guardar {len(cambios)} cambios", icon=":material/save:", key="mt_rc_guardar", disabled=len(cambios) == 0)
-        eliminar = b2.button(f"Eliminar {len(marcados)} seleccionados…", icon=":material/delete:", key="mt_rc_eliminar",
-                             disabled=len(marcados) == 0)
-        if eliminar:
-            st.session_state["mt_del_pend"] = [
-                dict(empresa=r.empresa, llave=r.llave, fecha=str(r.fecha)[:10], documento=r.documento, tercero=r.tercero,
-                     texto=r.texto, valor=float(r.valor), concepto=r.concepto, placa=r.placa)
-                for r in ed_base.loc[marcados].itertuples()]
-            st.rerun()
-        if guardar:
-            filas, quitar, log, ignorados = [], [], [], 0
-            for i in cambios:
-                b, e = ed_base.loc[i], ed.loc[i]
-                c_prev, p_prev = S.manual_prev.get(b["llave"], ("", ""))
-                c_new, p_new = c_prev, p_prev
-                if e["concepto"] != b["concepto"]:
-                    if e["concepto"] == AUTO:
-                        c_new = ""
-                    elif e["concepto"] in S.catalogo:
-                        c_new = e["concepto"]
-                    else:                                         # «pendiente» no se puede asignar a mano
-                        ignorados += 1
-                        continue
-                if e["placa"] != b["placa"]:
-                    p_new = "" if e["placa"] == AUTO_PLACA else e["placa"]
-                if c_new == "" and p_new == "":
-                    quitar.append((b["empresa"], b["llave"]))
-                else:
-                    filas.append(dict(empresa=b["empresa"], llave=b["llave"], concepto=c_new, placa=p_new,
-                                      texto_tipo=L.firma_texto(b["texto"], b["placa_detectada"]) if (c_new and aprender) else "",
-                                      tercero=b["tercero"] if pd.notna(b["tercero"]) else ""))
-                log.append(dict(empresa=b["empresa"], llave=b["llave"], texto=str(b["texto"])[:300], valor=b["valor"],
-                                concepto_antes=b["concepto"], concepto_despues=c_new or "(automático)",
-                                placa_antes=b["placa"], placa_despues=p_new or "(detectada en el texto)",
-                                accion="Revertida" if (c_new == "" and p_new == "") else "Reasignada"))
-            _guardar_overrides(S.ctx, filas, quitar, log)
-            if ignorados:
-                st.warning(f"{ignorados} cambios a «{L.PENDIENTE}» se ignoraron; usa «{AUTO}» para deshacer.")
-            st.success(f"{len(filas)} movimientos reasignados, {len(quitar)} devueltos a automático.")
-            st.rerun()
-
-
-def _reclasificar_grupo(S):
-    """Pendientes agrupados por texto y proveedor (de ambas compañías): un solo clic reasigna el grupo y deja el aprendizaje."""
-    if not S.es_admin:
-        st.info("Solo el administrador puede reclasificar.")
-        return
-    pend = S.mov_todos[S.mov_todos["concepto"] == L.PENDIENTE].copy()
-    if pend.empty:
-        st.success("No hay movimientos pendientes de clasificación.")
-        return
-    pend["firma"] = [L.firma_texto(t, p) for t, p in zip(pend["texto"], pend["placa_detectada"])]
-    pend["ter"] = pend["tercero"].fillna("").map(L.norm_texto)
-    g = pend.groupby(["firma", "ter"]).agg(n=("valor", "size"), valor=("valor", "sum")).reset_index() \
-        .sort_values("valor", ascending=False).head(200)
-    etiquetas = [f"{r.firma[:60] or '(sin texto)'} · {r.ter[:26] or 'sin proveedor'} · {r.n} mov. · {_n(r.valor)}"
-                 for r in g.itertuples()]
-    c1, c2 = st.columns([2.2, 1.4], vertical_alignment="bottom")
-    i = etiquetas.index(c1.selectbox("Grupo", etiquetas, key="mt_rec_grupo"))
-    concepto = c2.selectbox("Asignar al concepto", S.catalogo, key="mt_rec_concepto_g")
-    fila = g.iloc[i]
-    sel = pend[(pend["firma"] == fila["firma"]) & (pend["ter"] == fila["ter"])]
-    st.dataframe(sel[["empresa", "fecha", "placa", "tercero", "texto", "valor"]].head(8), hide_index=True, width="stretch",
-                 column_config={"empresa": "Compañía", "valor": st.column_config.NumberColumn("Valor", format="accounting"),
-                                "texto": st.column_config.TextColumn("Texto original", width="large")})
-    if st.button(f"Aplicar a los {len(sel)} movimientos", icon=":material/rule:", key="mt_rec_aplicar_g"):
-        filas = [dict(empresa=r.empresa, llave=r.llave, concepto=concepto, placa=S.manual_prev.get(r.llave, ("", ""))[1],
-                      texto_tipo=fila["firma"], tercero=r.tercero if pd.notna(r.tercero) else "") for r in sel.itertuples()]
-        log = [dict(empresa=r.empresa, llave=r.llave, texto=str(r.texto)[:300], valor=r.valor, concepto_antes=L.PENDIENTE,
-                    concepto_despues=concepto, placa_antes=r.placa, placa_despues=r.placa, accion="Reasignada (grupo)")
-               for r in sel.itertuples()]
-        _guardar_overrides(S.ctx, filas, [], log)
-        st.success(f"{len(sel)} movimientos clasificados como «{concepto}». Los futuros con este mismo texto y proveedor "
-                   "se clasificarán igual.")
-        st.rerun()
-
-
-def _historial(S):
-    h = S.ctx.leer("SELECT empresa, fecha, usuario, accion, texto, valor, concepto_antes, concepto_despues, placa_antes, "
-                   "placa_despues, motivo, llave FROM mtto_clasif_log ORDER BY fecha DESC")
-    if h.empty:
-        st.info("Aún no hay reasignaciones. Cada cambio de concepto o placa, y cada eliminación, quedará aquí con usuario y fecha.")
-        return
-    h = h[h["empresa"].isin(S.sel)]
-    st.dataframe(h.head(500), hide_index=True, width="stretch", height=360, column_config={
-        "empresa": "Compañía", "texto": st.column_config.TextColumn("Texto original", width="large"),
-        "valor": st.column_config.NumberColumn("Valor", format="accounting"),
-        "concepto_antes": "Concepto antes", "concepto_despues": "Concepto después",
-        "placa_antes": "Placa antes", "placa_despues": "Placa después", "llave": "ID del movimiento"})
-    st.caption(f"{len(h)} registros de {' + '.join(S.sel)} (se muestran los 500 más recientes).")
-
-
-def _memoria(S):
-    ctx, es_admin, manual, catalogo = S.ctx, S.es_admin, S.manual, S.catalogo
-    n1, n2, conflictos = L.construir_memoria(manual, catalogo)
-    st.markdown(f"**{len(n1)}** textos con proveedor · **{len(n2)}** textos sin importar el proveedor · "
-                f"**{conflictos}** con conceptos contradictorios (no se usan hasta resolverlos). "
-                "La memoria es común a las dos compañías: lo que se aprende en una se aplica en la otra.")
-    m = manual[manual["texto_tipo"].fillna("").ne("") & manual["concepto"].fillna("").ne("")]
-    if m.empty:
-        st.info("Aún no hay reasignaciones ni histórico. Cada vez que reasignes un concepto, el sistema aprende.")
-        return
-    t = m.groupby(["origen", "texto_tipo", "tercero", "concepto"]).size().rename("casos").reset_index() \
-        .sort_values("casos", ascending=False)
-    t["en_conflicto"] = t.duplicated(["texto_tipo", "tercero"], keep=False)
-    t["olvidar"] = False
-    ed = st.data_editor(t, hide_index=True, width="stretch", height=380, key="mt_mem_ed",
-                        disabled=["origen", "texto_tipo", "tercero", "concepto", "casos", "en_conflicto"] if es_admin else True,
-                        column_config={"texto_tipo": st.column_config.TextColumn("Texto (números como #)", width="large"),
-                                       "tercero": "Proveedor", "concepto": st.column_config.TextColumn("Concepto", width="large"),
-                                       "origen": "Origen", "casos": "Casos", "en_conflicto": "En conflicto",
-                                       "olvidar": st.column_config.CheckboxColumn("Olvidar")})
-    st.caption("«Olvidar» borra esas reasignaciones: los movimientos vuelven a clasificarse con las reglas. "
-               "Un texto en conflicto tiene dos conceptos distintos en el histórico.")
-    borrar = ed[ed["olvidar"]]
-    if es_admin and st.button(f"Olvidar {len(borrar)} entradas", icon=":material/delete:", key="mt_mem_borrar",
-                              disabled=borrar.empty):
-        exigir_admin(ctx)
-        for r in borrar.itertuples():
-            ctx.con.execute("DELETE FROM mtto_clasif_manual WHERE origen=? AND texto_tipo=? AND tercero=? AND concepto=?",
-                            (r.origen, r.texto_tipo, r.tercero, r.concepto))
-        ctx.con.commit()
-        ctx.registrar_carga(ctx.usuario, "Memoria mantenimiento", "pantalla", f"{len(borrar)} entradas olvidadas")
-        st.rerun()
-
-
-def _avanzado(S, reglas, sin_guardar):
-    if not S.es_admin:
-        return
-    with st.expander("Clasificación avanzada · pendientes por grupo, reglas, memoria e historial", icon=":material/tune:"):
-        st.caption("Orden con que se clasifica cada movimiento: 1) reasignado a mano · 2) histórico aprendido "
-                   "(mismo texto y proveedor ya reasignados siempre igual) · 3) reglas · 4) pendiente.")
-        t_grupo, t_reg, t_mem, t_his = st.tabs(["Pendientes por grupo", "Reglas", "Memoria aprendida", "Historial de cambios"])
-        with t_grupo:
-            _reclasificar_grupo(S)
-        with t_reg:
-            _reglas(S, reglas, sin_guardar)
-        with t_mem:
-            _memoria(S)
-        with t_his:
-            _historial(S)
-
-
-def _reglas(S, reglas, sin_guardar):
-    ctx, es_admin, catalogo = S.ctx, S.es_admin, S.catalogo
-    st.markdown(
-        "**Cómo escribir un patrón** (se compara sin tildes ni mayúsculas con la columna *texto*): "
-        "`ACEITE+MOTOR` = el texto debe tener ACEITE **y** MOTOR; `BANDA|VALVULA` = BANDA **o** VALVULA. "
-        "El *proveedor* se busca en la columna tercero. Si pones proveedor y patrón, deben cumplirse los dos. "
-        "Confianza **Baja**: el movimiento queda pendiente, con el concepto como sugerencia.")
-    if sin_guardar:
-        st.info("Estas son las reglas iniciales y aún no están guardadas.", icon=":material/info:")
-    vista = reglas.copy()
-    vista["activa"] = pd.to_numeric(vista["activa"], errors="coerce").fillna(1).astype(int).astype(bool)
-    vista["orden"] = pd.to_numeric(vista["orden"], errors="coerce")
-    ed = st.data_editor(vista, num_rows="dynamic", hide_index=True, width="stretch", key="mt_reglas_ed",
-                        disabled=not es_admin, column_config={
-                            "orden": st.column_config.NumberColumn("Orden", step=1),
-                            "patron": "Texto o patrón", "proveedor": "Proveedor",
-                            "concepto": st.column_config.SelectboxColumn("Concepto presupuestal", options=catalogo, width="large"),
-                            "confianza": st.column_config.SelectboxColumn("Confianza", options=L.CONFIANZAS),
-                            "observacion": st.column_config.TextColumn("Observación", width="large"),
-                            "activa": st.column_config.CheckboxColumn("Activa")})
-    if es_admin and st.button("Guardar reglas", icon=":material/save:", key="mt_guardar_reglas"):
-        _guardar_reglas(ctx, ed, catalogo)
-    elif not es_admin:
-        st.caption("Solo el administrador puede modificar las reglas.")
-    st.markdown("**Textos pendientes de clasificar** (agrupados por texto sin placa ni números y proveedor, de mayor a menor valor)")
-    p = L.textos_pendientes(S.mov_todos)
-    if p.empty:
-        st.success("No hay movimientos pendientes de clasificación.")
-    else:
-        st.dataframe(p.head(60), hide_index=True, width="stretch", height=300, column_config={
-            "texto_tipo": st.column_config.TextColumn("Texto (números como #)", width="large"),
-            "tercero": "Proveedor / tercero", "movimientos": "Movimientos",
-            "valor": st.column_config.NumberColumn("Valor", format="accounting")})
-        st.caption("Úsalos para crear reglas nuevas: copia las palabras que identifican el concepto.")
-
-
-def _guardar_reglas(ctx, df: pd.DataFrame, catalogo: list[str]):
-    exigir_admin(ctx)
-    df = df.dropna(how="all").copy()
-    for c in ("patron", "proveedor", "observacion"):
-        df[c] = df[c].fillna("").astype(str).str.strip()
-    df["confianza"] = df["confianza"].fillna("Media")
-    sin_concepto = df["concepto"].isna() | ~df["concepto"].isin(catalogo)
-    vacias = (df["patron"] == "") & (df["proveedor"] == "")
-    if (sin_concepto | vacias).any():
-        st.error(f"{int((sin_concepto | vacias).sum())} reglas incompletas: cada una necesita un concepto del presupuesto "
-                 "y un patrón o un proveedor. No se guardó nada.")
-        return
-    df["orden"] = pd.to_numeric(df["orden"], errors="coerce")
-    faltan = df["orden"].isna()
-    df.loc[faltan, "orden"] = (df["orden"].max() if df["orden"].notna().any() else 0) + 10 * (faltan.cumsum()[faltan])
-    ctx.con.execute("DELETE FROM mtto_reglas")
-    for r in df.itertuples(index=False):
-        ctx.con.execute("INSERT INTO mtto_reglas(orden, patron, proveedor, concepto, confianza, observacion, activa) "
-                        "VALUES(?,?,?,?,?,?,?)",
-                        (float(r.orden), r.patron, r.proveedor, r.concepto, r.confianza, r.observacion,
-                         1 if r.activa else 0))
-    ctx.con.commit()
-    ctx.registrar_carga(ctx.usuario, "Reglas mantenimiento", "editor", f"{len(df)} reglas")
-    st.success(f"{len(df)} reglas guardadas.")
-    st.rerun()
 
 
 # ================================================================== pestañas
@@ -1245,7 +744,7 @@ def _movs(S, ambito: str) -> pd.DataFrame:
     return m[m["ambito"] == ambito]
 
 
-def _toggle_abrir(S, key: str, etiqueta: str = "Desplegar conceptos", hondo: int = 2) -> set:
+def _toggle_abrir(S, key: str, etiqueta: str = "Desplegar movimientos", hondo: int = 2) -> set:
     """Niveles que se abren de entrada: con una placa seleccionada, hasta los movimientos (`hondo` = niveles que se abren);
     si no, solo el primer nivel."""
     abrir = st.toggle(etiqueta, value=bool(S.placa), key=key)
@@ -1254,159 +753,61 @@ def _toggle_abrir(S, key: str, etiqueta: str = "Desplegar conceptos", hondo: int
 
 def _aviso_arbol(m: pd.DataFrame):
     if len(m) > MAX_MOV_ARBOL:
-        st.info(f"Hay {len(m):,} movimientos en esta vista: para que la página siga ágil, el detalle de cada concepto no se incrusta "
-                "en el árbol. Filtra por placa o concepto, o ábrelo completo en «Auditoría de movimientos».".replace(",", "."),
+        st.info(f"Hay {len(m):,} movimientos en esta vista: para que la página siga ágil, el detalle de cada placa no se incrusta "
+                "en el árbol. Filtra por placa o ábrelo completo en «Auditoría de movimientos».".replace(",", "."),
                 icon=":material/info:")
 
 
-def _flota_datos(S, conc_f=None, est_f=None):
-    """Conceptos presupuestales de Flota (vehículos + generales) con los filtros aplicados. Los generales no se atribuyen a una
-    placa ni tienen concepto de gasto: se ocultan cuando hay filtro de placa o de concepto de gasto."""
+def _flota_datos(S, est_f=None):
+    """Placas de Flota y gastos generales (sin placa) con el filtro de estado aplicado. Los generales no se atribuyen a una placa:
+    se ocultan cuando hay una placa seleccionada."""
     v = S.vistas
-    nodos = L.arbol_placas(v, None, conc_f or None, est_f or None)
+    nodos = L.arbol_placas(v, None, None, est_f or None)
     g = v["globales"]
-    if S.placa or conc_f:
+    if S.placa:
         g = g.iloc[0:0]
     elif est_f:
         g = g[g["estado"].isin(est_f)]
     return nodos, g, _categorias(S, nodos, g)
 
 
-def _excel_informe_meses(S, t, g_gen, m, mg, conc_f, est_f, antes: dict | None = None, despues: dict | None = None,
-                         titulo_extra: str = "", diseno: bool = False, resaltar: str | None = None, resumen=None,
-                         rotulo_ppto: str = "Presupuesto", extra_placa: pd.DataFrame | None = None, extra_solo_sobre: tuple = ()) -> bytes:
+def _tabla_referencias_excel(mv: pd.DataFrame) -> pd.DataFrame:
+    """Las 5 referencias de mayor participación (las de la pantalla, de `L.referencias_top`) + «Otras referencias y movimientos sin
+    referencia» + TOTAL = el total de mantenimiento sobre el que se calcula cada %."""
+    top, total, _ = L.referencias_top(mv)
+    filas = [{"Referencia": r.referencia, "Artículo": r.articulo, "Valor ejecutado": float(r.ejecutado), "% del total": float(r.participacion),
+              "Movimientos": int(r.movimientos), "Placas": int(r.placas), "Cantidad": float(r.cantidad)} for r in top.itertuples()]
+    resto = total - float(top["ejecutado"].sum())
+    filas.append({"Referencia": "", "Artículo": "Otras referencias y movimientos sin referencia", "Valor ejecutado": resto,
+                  "% del total": resto / total if total else 0.0, "Movimientos": len(mv) - int(top["movimientos"].sum()), "Placas": None, "Cantidad": None})
+    filas.append({"Referencia": "TOTAL", "Artículo": "", "Valor ejecutado": total, "% del total": 1.0 if total else 0.0,
+                  "Movimientos": len(mv), "Placas": None, "Cantidad": None})
+    return pd.DataFrame(filas)
+
+
+def _excel_informe_meses(S, nodos: list[dict], mp: pd.DataFrame, mg: pd.DataFrame, g_gen: pd.DataFrame, mv: pd.DataFrame) -> bytes:
     """Informe «ejecución vs presupuesto» de Flota con la ejecución SEPARADA POR MES (ejecución septiembre, ejecución octubre…; sin el
-    acumulado). Son las mismas tablas de la pantalla —por concepto de gasto y, para el administrador, por placa y por placa y
-    concepto— con los mismos filtros (concepto, estado, placa). Los movimientos salen de la misma base de la pantalla, así que las
-    columnas de meses suman el «Ejecutado» que se ve. `antes` / `despues` = hojas adicionales (nombre -> tabla) que van antes o después
-    de las tres del informe (las usa el informe reclasificado)."""
-    v, cfg, hasta_mes = S.vistas, S.cfg, S.hasta_mes
-    conceptos = pd.concat([t.assign(ambito=L.AMB_PLACAS), g_gen.assign(ambito=L.AMB_GEN)], ignore_index=True)
-    mov_c = pd.concat([m[m["concepto"].isin(set(t["concepto"]))], mg[mg["concepto"].isin(set(g_gen["concepto"]))]], ignore_index=True) \
-        if len(g_gen) else m[m["concepto"].isin(set(t["concepto"]))]
-    hojas = {"Por concepto de gasto": L.tabla_por_mes(conceptos.drop(columns=["tipo_concepto", "texto_original"], errors="ignore"),
-                                                      mov_c, ["ambito", "concepto"], cfg, hasta_mes)}
-    if S.es_admin:
-        ppc = v["por_placa_concepto"]
-        if conc_f:
-            ppc = ppc[ppc["concepto"].isin(conc_f)]
-        if est_f:
-            ppc = ppc[ppc["estado"].isin(est_f)]
-        ppc = _sin_ceros(ppc)
-        if conc_f or est_f:                              # con filtros, el total por placa sale de lo que queda a la vista
-            meta = ppc.drop_duplicates("placa").set_index("placa")[["numero_interno", "tipo"]]
-            pp = L.con_metricas(ppc.groupby("placa")[["presupuesto", "ejecutado", "movimientos"]].sum().join(meta).reset_index()
-                                .assign(concepto=""))
-        else:
-            pp = _sin_ceros(v["por_placa"])
-        mov_p = m[m["placa"].isin(set(pp["placa"]))]
-        hojas["Por placa"] = L.tabla_por_mes(pp.drop(columns=["saldo", "concepto"], errors="ignore"), mov_p, ["placa"], cfg, hasta_mes)
-        hojas["Por placa y concepto"] = L.tabla_por_mes(ppc.drop(columns=["saldo", "texto_original"], errors="ignore"), m,
-                                                        ["placa", "concepto"], cfg, hasta_mes)
+    acumulado): por placa, los gastos generales sin placa y las 5 referencias de mayor participación. Son las mismas cifras de la pantalla
+    (mismo filtro de estado y de placa); las columnas de meses suman el «Ejecutado» que se ve."""
+    cfg, hasta_mes = S.cfg, S.hasta_mes
+    hojas = {}
+    filas = [{k: v for k, v in n.items() if k not in ("hijos", "nivel")} for n in nodos]
+    pp = _sin_ceros(pd.DataFrame(filas)) if filas else pd.DataFrame()
+    if len(pp):
+        hojas["Por placa"] = L.tabla_por_mes(pp.drop(columns=["saldo", "concepto"], errors="ignore"), mp[mp["placa"].isin(set(pp["placa"]))],
+                                             ["placa"], cfg, hasta_mes)
+    if len(g_gen):
+        gg = L.con_metricas(pd.DataFrame({"ambito": [L.AMB_GEN], "presupuesto": [float(g_gen["presupuesto"].sum())],
+                                          "ejecutado": [float(g_gen["ejecutado"].sum())], "movimientos": [int(g_gen["movimientos"].sum())]}))
+        hojas["Gastos generales sin placa"] = L.tabla_por_mes(gg.drop(columns=["saldo"], errors="ignore"), mg, ["ambito"], cfg, hasta_mes, total=None)
+    hojas["Referencias principales"] = _tabla_referencias_excel(mv)
     titulo = (f"Ejecución vs presupuesto por mes · Flota y Equipo de transporte · {S.escenario} · {S.hasta}"
-              + (f" · placa {S.placa}" if S.placa else "") + " · Variación = ejecución − presupuesto" + titulo_extra)
-    todas = {**(antes or {}), **hojas, **(despues or {})}
-    return L.escribir_informe_diseno(todas, resaltar, resumen, rotulo_ppto, extra_placa, extra_solo_sobre) if diseno else L.escribir_informe_mensual(todas, titulo)
-
-
-CONCEPTO_OTROS = "OTROS"
-
-
-def _excel_informe_reclasificado(S, mes: int = 0) -> bytes:
-    """Informe «ejecución vs presupuesto por mes» de Flota con las referencias cuyo concepto del maestro es «OTROS» mostradas como un
-    concepto propio (sin presupuesto asignado) en vez de PENDIENTE DE CLASIFICACIÓN. Solo cambia el Excel: la pantalla y la base no se
-    modifican. Mismas tres hojas del informe por mes (concepto, placa, placa y concepto), más «Resumen», «Reclasificación» (qué entró
-    a cada concepto desde SISPO) y «Pendientes por referencia» (lo que de verdad sigue sin concepto, sin OTROS). Sin filtros.
-    `mes` = 0: todos los meses hasta el corte. `mes` = n: solo ese mes, con la ejecución de ese mes y su presupuesto. OJO: el presupuesto
-    por placa y concepto se carga para TODO el escenario (no por mes); el del mes se obtiene prorrateando con el peso de ese mes en el
-    presupuesto mensual del sub-rubro Flota (que sí es mensual). El «Resumen» por sub-rubro usa el presupuesto mensual real."""
-    pr, er = _rubro_sel(S)
-    cfg = dict(S.cfg, etiqueta=P.version_de_escenario(S.escenario) or "Normal")
-    nombres, orden, p_, e_ = L.serie_subrubros(pr, er, cfg)
-    ppto_u = S.ppto_sel_anual                                                         # el presupuesto total: aquí se prorratea al `mes` pedido
-    if mes:                                                                           # placas y generales por el peso del mes; Tecno/SOAT ya son mensuales
-        usuario_ = None if S.ver_todo else S.ctx.usuario
-        ppto_u = pd.concat([_ppto_del_mes(S.datos_e[e], S.cfg, mes, S.asig, usuario_)[0] for e in S.sel], ignore_index=True)
-    m = S.mov_todos[S.mov_todos["empresa"].isin(S.sel)]
-    if mes:
-        m = m[pd.to_numeric(m["mes"], errors="coerce") == mes]
-    sin_clas = m["concepto"] == L.PENDIENTE                                          # todo lo que no quedó en un concepto del presupuesto
-    m2 = m.assign(concepto=m["concepto"].mask(sin_clas, CONCEPTO_OTROS))
-    v2 = L.calcular(ppto_u, m2, S.oficial, S.placa, S.tipos)
-    S2 = SimpleNamespace(**{**vars(S), "vistas": v2})
-    if mes:                                              # las columnas de «tabla_por_mes» salen de cfg y hasta_mes
-        S2.cfg, S2.hasta_mes, S2.hasta = dict(S.cfg, meses=(mes, S.cfg["meses"][1])), mes, f"{MESES_L[mes - 1]} {S.cfg['anio']}"
-    t = _sin_ceros(v2["por_concepto"][v2["por_concepto"]["tipo_concepto"].isin([L.AMB_PLACAS, "Pendiente", CONCEPTO_OTROS])])
-    _, g_gen, _ = _flota_datos(S2)
-    g_gen = _sin_ceros(g_gen)
-    mp, mg = _movs(S2, L.AMB_PLACAS), _movs(S2, L.AMB_GEN)
-
-    # ---- «Por placa»: ejecutado por origen (SISPO / SAP) y, en las placas sobre ejecutadas, los conceptos con mayor ejecución
-    mpv = mp.assign(valor=pd.to_numeric(mp["valor"], errors="coerce").fillna(0.0))
-    es_sp = mpv["sispo"].fillna(False).astype(bool) if "sispo" in mpv else pd.Series(False, index=mpv.index)
-    v_sispo, v_sap = mpv[es_sp].groupby("placa")["valor"].sum(), mpv[~es_sp].groupby("placa")["valor"].sum()
-    g_pc = mpv.groupby(["placa", "concepto"])["valor"].sum().reset_index()
-    g_pc = g_pc[g_pc["valor"] > 0].sort_values(["placa", "valor"], ascending=[True, False])
-    top = {pl: list(zip(x["concepto"], x["valor"]))[:3] for pl, x in g_pc.groupby("placa")}
-    cols_top = [c for i in (1, 2, 3) for c in (f"Concepto {i} de mayor ejecución", f"Valor concepto {i}")]
-    filas_ex = []
-    for pl in sorted(set(mpv["placa"])):
-        fila_ = {"Placa": pl, "Ejecutado SISPO": float(v_sispo.get(pl, 0.0)), "Ejecutado SAP": float(v_sap.get(pl, 0.0))}
-        for i, (cn, vl) in enumerate(top.get(pl, [])[:3], start=1):
-            fila_[f"Concepto {i} de mayor ejecución"], fila_[f"Valor concepto {i}"] = cn, float(vl)
-        filas_ex.append(fila_)
-    extra_placa = pd.DataFrame(filas_ex).reindex(columns=["Placa", "Ejecutado SISPO", "Ejecutado SAP", *cols_top])
-    # ---- «Detalle sobre ejecución»: de cada placa sobre ejecutada, los movimientos más representativos de SISPO (salidas de inventario)
-    # y de SAP (todo lo demás: facturas, servicios…); lo que no entra en el top va en una fila «Resto» para que cada origen cuadre
-    N_TOP = 5
-    pp_ = v2["por_placa"]
-    sobre = pp_[pp_["estado"] == "Sobre ejecutado"].assign(_exceso=lambda d: d["ejecutado"] - d["presupuesto"]).sort_values("_exceso", ascending=False)
-    filas_d = []
-    for r_ in sobre.itertuples():
-        mpl = mpv[mpv["placa"] == r_.placa]
-        tot_pl = float(mpl["valor"].sum())
-        for origen_, sel_ in (("SISPO", es_sp[mpl.index]), ("SAP", ~es_sp[mpl.index])):
-            x = mpl[sel_.values]
-            if x.empty:
-                continue
-            x = x.sort_values("valor", ascending=False)
-            for mv_ in x.head(N_TOP).itertuples():
-                es_k = origen_ == "SISPO"
-                filas_d.append(dict(
-                    Placa=r_.placa, Tipo=getattr(r_, "tipo", ""), Origen=origen_, Concepto=mv_.concepto,
-                    Fecha=str(mv_.fecha)[:10], Documento=str(mv_.documento),
-                    Referencia=str(getattr(mv_, "codigo_articulo", "") or "") if es_k else "",
-                    **{"Artículo / texto": str(mv_.texto), "Proveedor / bodega": str(mv_.tercero or "")},
-                    Cantidad=float(mv_.cantidad) if es_k and pd.notna(getattr(mv_, "cantidad", None)) else None,
-                    Valor=float(mv_.valor), **{"% de la ejecución de la placa": float(mv_.valor) / tot_pl if tot_pl else None}))
-            if len(x) > N_TOP:
-                rest = x.iloc[N_TOP:]
-                filas_d.append(dict(
-                    Placa=r_.placa, Tipo=getattr(r_, "tipo", ""), Origen=origen_, Concepto="", Fecha="", Documento="", Referencia="",
-                    **{"Artículo / texto": f"Resto: {len(rest)} movimientos de menor valor", "Proveedor / bodega": ""},
-                    Cantidad=None, Valor=float(rest["valor"].sum()),
-                    **{"% de la ejecución de la placa": float(rest["valor"].sum()) / tot_pl if tot_pl else None}))
-    detalle = pd.DataFrame(filas_d, columns=["Placa", "Tipo", "Origen", "Concepto", "Fecha", "Documento", "Referencia", "Artículo / texto",
-                                             "Proveedor / bodega", "Cantidad", "Valor", "% de la ejecución de la placa"])
-    # ---- hoja «Resumen»: por sub-rubro y mes, y origen de la ejecución de Flota
-    meses = [mes] if mes else list(range(L.desde_mes(S.cfg), S.hasta_mes + 1))
-    mv = S.vistas["movimientos"]
-    mv = mv[mv["ambito"].isin([L.AMB_PLACAS, L.AMB_GEN])]
-    mv_s = mv["sispo"].fillna(False).astype(bool) if "sispo" in mv else pd.Series(False, index=mv.index)
-    por_mes = lambda d: {int(k): float(x) for k, x in d.groupby("mes")["valor"].sum().items()}
-    origen = [("Salidas de inventario (SISPO, con detalle por referencia)", por_mes(mv[mv_s]), "Kardex de SISPO ya reclasificado por placa y concepto."),
-              ("Otros movimientos de SAP (facturas, servicios…)", por_mes(mv[~mv_s]), "")]
-    sub = f"{S.escenario} · " + (f"solo {MESES_L[mes - 1]} · " if mes else "") + " y ".join(MESES_L[m - 1].capitalize() for m in meses) + " por separado · Valores en pesos"
-    fn_resumen = lambda ws: L.hoja_resumen_mantenimiento(ws, "Ejecución vs presupuesto · Mantenimiento · " + ", ".join(S.sel), sub, meses, nombres,
-                                                         orden, p_, e_, cfg, origen, [], None)
-    return _excel_informe_meses(S2, t, g_gen, mp, mg, [], [], antes={"Resumen": pd.DataFrame()},      # el contenido lo escribe fn_resumen
-                                despues={"Detalle sobre ejecución": detalle}, titulo_extra=" · OTROS como concepto propio",
-                                diseno=True, resaltar=CONCEPTO_OTROS, resumen=fn_resumen, extra_placa=extra_placa, extra_solo_sobre=tuple(cols_top),
-                                rotulo_ppto=f"Presupuesto {MESES_L[mes - 1]}\n(prorrateado)" if mes else "Presupuesto")
+              + (f" · placa {S.placa}" if S.placa else "") + " · Variación = ejecución − presupuesto")
+    return L.escribir_informe_mensual(hojas, titulo)
 
 
 def _vista_mes(S, mes: int):
-    """Vista de Flota de UN mes con las mismas cifras que usa el Excel reclasificado: presupuesto del mes (el de placa y concepto se prorratea con
+    """Vista de Flota de UN mes: presupuesto del mes (el de cada placa se prorratea con
     el peso del mes en el presupuesto mensual de Flota; Tecnomecánica/SOAT ya son mensuales) y solo los movimientos de ese mes. `mes` = 0:
     la vista de la página tal cual (todo el periodo seleccionado). Devuelve (S con esas vistas, movimientos de placas)."""
     if not mes:
@@ -1435,54 +836,12 @@ def _top_sobre(nodos: list[dict], n: int = 10) -> list[dict]:
     return sorted(c, key=lambda x: (-(float(x["ejecutado"]) - float(x["presupuesto"])), x["placa"]))[:n]
 
 
-N_CONCEPTOS_TOP = 3
-
-
-def _partir_conceptos(h: pd.DataFrame, k: int = N_CONCEPTOS_TOP) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Conceptos de una placa -> (los `k` de mayor ejecución, el resto). Entre los dos están TODOS los conceptos de la placa: lo que suman
-    (presupuesto y ejecución) es lo mismo que suma la placa."""
-    principales = h[h["ejecutado"] > 0.5].sort_values(["ejecutado", "presupuesto"], ascending=False).head(k)
-    return principales, h.drop(principales.index)
-
-
-def _bloques_placa_top3(S, nodos: list[dict], grupos: dict, embebe: bool, abrir: set) -> list[str]:
-    """Placa -> sus 3 conceptos de mayor ejecución (cada uno abre en sus movimientos) + «Otros», que junta el resto y se abre en los
-    conceptos que contiene. Así la tabla no se alarga y los renglones siguen sumando el total de la placa."""
-    bloques = []
-    for n in nodos:
-        principales, resto = _partir_conceptos(n["hijos"])
-        hijos = []
-        for r in principales.to_dict("records"):
-            nietos = _filas_mov(grupos.get((n["placa"], r["concepto"])), 2, S.multi) if embebe else []
-            hijos.append(_bloque(_fila(r["concepto"], _celdas(r), 1, "", _orig_distinto(r.get("texto_original"), r["concepto"])),
-                                 nietos, 1 in abrir))
-        if len(resto):
-            t = L.con_metricas(pd.DataFrame({"presupuesto": [float(resto["presupuesto"].sum())], "ejecutado": [float(resto["ejecutado"].sum())],
-                                             "movimientos": [int(resto["movimientos"].sum())]})).iloc[0]
-            comp = [_fila(r["concepto"], _celdas(r), 2) for r in resto.to_dict("records")]
-            hijos.append(_bloque(_fila("Otros", _celdas(t), 1, _tags(_pl(len(resto), "concepto"))), comp, False))
-        etiqueta = _tags(str(n.get("tipo") or "")[:36], S.emp_placa.get(n["placa"]) if S.multi else "")
-        bloques.append(_bloque(_fila(n["placa"], _celdas(n), 0, etiqueta), hijos, 0 in abrir))
-    return bloques
-
-
-def _cuadra_top3(nodos: list[dict]) -> tuple[float, float]:
-    """Diferencia (presupuesto, ejecutado) entre cada placa y la suma de sus 3 conceptos principales + «Otros»: debe ser 0."""
-    dp = de = 0.0
-    for n in nodos:
-        p, r = _partir_conceptos(n["hijos"])
-        dp += float(n["presupuesto"]) - float(p["presupuesto"].sum()) - float(r["presupuesto"].sum())
-        de += float(n["ejecutado"]) - float(p["ejecutado"].sum()) - float(r["ejecutado"].sum())
-    return dp, de
-
-
 def _html_tipos(S, cats: list[dict], mp: pd.DataFrame, abrir: set) -> str:
-    """Árbol tipo de vehículo -> placa -> concepto de gasto -> movimiento. Los conceptos generales (sin placa) van como renglones
-    sueltos al final, así el total es el mismo de los indicadores."""
-    grupos = _agrupar(mp, ["placa", "concepto"])
+    """Árbol tipo de vehículo -> placa -> movimiento. Los gastos generales (sin placa) van en una sola fila, así el total es el de los indicadores."""
+    grupos = _agrupar(mp, ["placa"])
     embebe = len(mp) <= MAX_MOV_ARBOL
     met = _df_categorias(cats, total=False).to_dict("records")
-    filas = [_encabezado_arbol("Tipo de vehículo / placa / concepto de gasto / movimiento")]
+    filas = [_encabezado_arbol("Tipo de vehículo / placa / movimiento")]
     vistos = []
     for c, t in sorted(zip(cats, met), key=lambda q: -q[0]["ejecutado"]):
         if c["presupuesto"] == 0 and c["ejecutado"] == 0:
@@ -1490,371 +849,125 @@ def _html_tipos(S, cats: list[dict], mp: pd.DataFrame, abrir: set) -> str:
         vistos.append(c)
         nodos = [n for n in sorted(c["nodos"], key=lambda n: (-float(n["ejecutado"]), -float(n["presupuesto"])))
                  if n["presupuesto"] != 0 or n["ejecutado"] != 0]
-        hijos = _bloques_placa(S, nodos, grupos, embebe, 1, abrir, False, con_tipo=False) if nodos else []
+        hijos = _bloques_placa(S, nodos, grupos, embebe, 1, abrir, con_tipo=False) if nodos else []
         sub = _pl(c["placas"], "placa") if c["placas"] else ("general" if c["general"] else "")
         filas.append(_bloque(_fila(c["nombre"], _celdas(t), 0, _tags(sub)), hijos, 0 in abrir))
     return _cierre(filas, sum(c["presupuesto"] for c in vistos), sum(c["ejecutado"] for c in vistos), int(sum(c["movimientos"] for c in vistos)))
 
 
-def _excel_hallazgos(R: dict, titulo: str) -> bytes:
-    """Excel con todos los hallazgos y, en «Intervenciones», la base de la que salen (una fila por placa + concepto + fecha)."""
-    from io import BytesIO
-    cob = R["cobertura"]
-    resumen = pd.DataFrame([
-        ("Periodo", titulo), ("Valor total de los movimientos de placas", cob["total"]), ("Analizado (concepto clasificado)", cob["analizado"]),
-        ("Pendiente de clasificación", cob["pendiente"]), ("Concepto OTROS", cob["otros"]), ("Sin placa identificada", cob["sin_placa"]),
-        ("Concilia (suma de partes = total)", "Sí" if cob["concilia"] else "NO"),
-        ("Conceptos rutinarios (fuera de reincidencia y repeticiones)", ", ".join(R["rutinarios"]) or "ninguno")], columns=["Concepto", "Valor"])
-    hojas = {"Resumen": resumen, "Alertas": R["alertas"], "Pareto sobrecosto": R["pareto"], "Frente a sus pares": R["frecuencia"], "Reincidencia": R["reincidencia"], "Repeticiones cortas": R["repeticiones"],
-             "Eventos atípicos": R["atipicos"], "Frente a su tipo": R["desproporcion"], "Concentración": R["concentracion"],
-             "Intervenciones": R["intervenciones"]}
-    buf = BytesIO()
-    with pd.ExcelWriter(buf, engine="xlsxwriter", datetime_format="dd/mm/yyyy") as xw:
-        for nombre, d in hojas.items():
-            d = d.copy()
-            for c in d.columns:
-                if str(d[c].dtype).startswith("datetime"):
-                    d[c] = d[c].dt.date
-            d.to_excel(xw, sheet_name=nombre[:31], index=False)
-            ws = xw.sheets[nombre[:31]]
-            for i, c in enumerate(d.columns):
-                ws.set_column(i, i, 60 if c in ("mensaje", "detalle", "texto") else max(12, min(32, len(str(c)) + 4)))
-    return buf.getvalue()
+def _movs_vista(S, nodos: list[dict], g_gen: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Movimientos que componen los indicadores de la pestaña con el filtro de estado aplicado: los de las placas que se ven y, si se ven,
+    los de los gastos generales. Es la base de las 5 referencias: su suma es el «Ejecutado» del indicador."""
+    mp, mg = _movs(S, L.AMB_PLACAS), _movs(S, L.AMB_GEN)
+    return mp[mp["placa"].isin({n["placa"] for n in nodos})], (mg if len(g_gen) else mg.iloc[0:0])
 
 
-def _sistema(concepto: str) -> str:
-    """Sistema al que pertenece un concepto: su primer tramo, antes de « - », «;», «(», «/» o «,» (p. ej. «FRENOS (bandas, válvulas)» -> «Frenos»).
-    Es una agrupación por NOMBRE, no una clasificación técnica: depende de cómo estén escritos los conceptos en el catálogo."""
-    t = re.split(r" - |;|\(|/|,", str(concepto))[0].strip()
-    return t.capitalize() if t else "Sin sistema"
+def _limpiar_sel(key: str, opciones):
+    """Si la opción elegida en un selectbox ya no está (los filtros cambiaron la lista), se descarta para que tome la primera."""
+    if key in st.session_state and st.session_state[key] not in set(opciones):
+        del st.session_state[key]
 
 
-def _señales_placa(R: dict, placa: str, n: int = 3) -> str:
-    """Las señales de una placa en una línea corta, sin repetir el mismo sistema."""
-    s = [f"{_sistema(r.concepto)} ×{r.intervenciones} (típico {r.tipico:g})" for r in R["frecuencia"].query("placa == @placa").itertuples()]
-    s += [f"{_sistema(r.concepto)} atípico ({r.veces_mediana:.1f}× lo habitual)" for r in R["atipicos"].query("placa == @placa").itertuples()]
-    s += [f"gasto {r.veces_tipo:.1f}× su tipo" for r in R["desproporcion"].query("placa == @placa").itertuples()]
-    vistos = list(dict.fromkeys(s))
-    return " · ".join(vistos[:n]) + (f" · +{len(vistos) - n}" if len(vistos) > n else "")
+def _detalle_referencia(S, mv: pd.DataFrame, r) -> None:
+    """Todo lo de UNA referencia dentro de la vista: sus cifras, en qué placas y meses se gastó y sus movimientos."""
+    d = L.movimientos_referencia(mv, r.referencia)
+    d = d.assign(valor=pd.to_numeric(d["valor"], errors="coerce").fillna(0.0), mes=pd.to_numeric(d["mes"], errors="coerce"))
+    color = E.AZUL
+    st.html(E.kpis([
+        dict(label="Valor ejecutado", valor=E.millones(float(r.ejecutado)), sub=E.pesos(float(r.ejecutado)), icono="receipt", color=color, fondo=E.AZUL_SUAVE),
+        dict(label="% del mantenimiento total", valor=E.pct_txt(float(r.participacion)), sub="Sobre el ejecutado de los indicadores",
+             icono="check", color=color, fondo=E.AZUL_SUAVE),
+        dict(label="Movimientos", valor=f"{int(r.movimientos):,}".replace(",", "."), sub=_pl(int(r.placas), "placa") if r.placas else "sin placa asignada",
+             icono="receipt", color=color, fondo=E.AZUL_SUAVE),
+        dict(label="Cantidad", valor=f"{float(r.cantidad):,.0f}".replace(",", "."), sub="Unidades según SISPO", icono="wallet", color=color, fondo=E.AZUL_SUAVE),
+    ]))
+    c1, c2 = st.columns(2)
+    with c1:
+        st.markdown("**Por placa**")
+        pl = d.groupby("placa")["valor"].sum().sort_values(ascending=False)
+        pl = pl[pl.abs() > 0.5]
+        if len(pl):
+            st.html(E.lista_participacion([(k, float(v)) for k, v in pl.head(10).items()], total=float(r.ejecutado), formato=E.pesos))
+            if len(pl) > 10:
+                st.caption(f"Se muestran las 10 placas de mayor valor de {len(pl)}.")
+        else:
+            st.caption("Sin valor por placa.")
+    with c2:
+        st.markdown("**Por mes**")
+        mes = d.groupby("mes")["valor"].sum()
+        mes = mes[mes.abs() > 0.5]
+        if len(mes):
+            st.html(E.lista_participacion([(f"{MESES_L[int(k) - 1].capitalize()} {S.cfg['anio']}", float(v)) for k, v in mes.items()],
+                                          total=float(r.ejecutado), formato=E.pesos))
+        else:
+            st.caption("Sin valor por mes.")
+    with st.expander(f"Movimientos de la referencia ({len(d)})", icon=":material/list:"):
+        cols = [c for c in ["fecha", "placa", "documento", "tercero", "cantidad", "valor"] if c in d.columns]
+        t = d.sort_values("fecha", ascending=False)[cols].assign(fecha=lambda x: pd.to_datetime(x["fecha"], errors="coerce"))
+        st.dataframe(t, hide_index=True, width="stretch", height=min(380, 60 + 35 * len(t)), column_config={
+            "fecha": st.column_config.DateColumn("Fecha", format="DD/MM/YYYY"), "placa": "Placa", "documento": "Documento",
+            "tercero": "Bodega / tercero", "cantidad": st.column_config.NumberColumn("Cantidad", format="%g"),
+            "valor": st.column_config.NumberColumn("Valor", format="accounting")})
 
 
-def _panel_placa(placa: str, tipo: str, iv: pd.DataFrame, R: dict, tipos: dict):
-    """Ficha de la placa elegida: cifras, sus señales frente a sus pares, comparativo por concepto contra lo típico de su tipo y movimientos."""
-    import flota_hallazgos as H
-    d = iv[iv["placa"] == placa]
-    if d.empty:
-        st.caption("La placa no tiene intervenciones clasificadas.")
-        return
-    señales = [("Frecuencia", f"{r.concepto}: {r.intervenciones} intervenciones; lo típico en {tipo.lower()} es {r.tipico:g}")
-               for r in R["frecuencia"].query("placa == @placa").itertuples()]
-    señales += [("Gasto atípico", f"{r.concepto}: {E.pesos(r.valor)}, {r.veces_mediana:.1f}× lo habitual del concepto") for r in R["atipicos"].query("placa == @placa").itertuples()]
-    señales += [("Gasto vs su tipo", f"{r.veces_tipo:.1f}× la mediana de las placas {tipo.lower()}") for r in R["desproporcion"].query("placa == @placa").itertuples()]
-    st.html(f'<div style="display:flex;gap:28px;align-items:baseline;flex-wrap:wrap;margin:.2rem 0 .4rem"><span style="font-size:1.15rem;font-weight:600;color:{E.NAVY}">'
-            f'{escape(placa)}</span><span style="color:#667085">{escape(tipo)}</span><span><b>{E.pesos(float(d["valor"].sum()))}</b> clasificado</span>'
-            f'<span><b>{len(d)}</b> intervenciones</span></div>')
-    if señales:
-        st.html("".join(f'<div style="margin:.15rem 0"><span class="mt-tag" style="background:#fdeaea;color:#8a1f1f">{escape(k)}</span> {escape(v)}</div>'
-                        for k, v in señales) + '<div style="color:#667085;font-size:.8rem;margin-top:.3rem">Patrones observados frente a sus pares; la causa se confirma con el taller.</div>')
-    else:
-        st.caption("Sin señales: comportamiento dentro de lo habitual de su tipo.")
-    if len(d[d["fecha"].notna()]) >= 2:
-        st.plotly_chart(_fig_placa_tiempo(d, R["atipicos"][R["atipicos"]["placa"] == placa]), width="stretch", config={"displayModeBar": False},
-                        key=f"mt_nov_tiempo_{placa}")
-    cmp_ = H.comparativo_placa(iv, tipos, placa)
-    if len(cmp_):
-        st.markdown("**Frente a lo típico de su tipo**")
-        st.dataframe(cmp_.head(12), hide_index=True, width="stretch", height=min(380, 60 + 35 * min(len(cmp_), 12)),
-                     column_config={"concepto": "Concepto", "intervenciones": st.column_config.NumberColumn("Esta placa", format="%d"),
-                                    "tipico": st.column_config.NumberColumn("Típico del tipo", format="%.1f", help="Mediana de intervenciones entre las placas del tipo que tuvieron el concepto; vacío si hay menos de 3 placas para comparar."),
-                                    "pares": st.column_config.NumberColumn("Placas comparadas", format="%d"),
-                                    "veces": st.column_config.NumberColumn("Veces lo típico", format="%.1f×"),
-                                    "costo": st.column_config.NumberColumn("Costo", format="accounting")})
-    with st.expander("Movimientos de la placa", icon=":material/list:"):
-        mv = d.sort_values("fecha", ascending=False)[["fecha", "concepto", "valor", "tercero", "texto"]]
-        st.dataframe(mv, hide_index=True, width="stretch", height=min(320, 60 + 35 * len(mv)),
-                     column_config={"fecha": st.column_config.DateColumn("Fecha", format="DD/MM/YYYY"), "concepto": "Concepto",
-                                    "valor": st.column_config.NumberColumn("Valor", format="accounting"), "tercero": "Proveedor", "texto": "Detalle"})
-
-
-COLOR_CLASE = {"A": "#d03b3b", "B": "#e8892c", "C": "#9aa7b8"}
-
-
-def _html_clases(par: pd.DataFrame, corte: float, n_con_gasto: int) -> str:
-    """Tres tarjetas A/B/C: cuántas placas, cuánto sobrecosto y qué % del total concentra cada clase."""
-    nombres = {"A": f"Concentran el {corte * 100:.0f}%", "B": "Siguiente 15%" if corte >= .8 else "Siguiente tramo", "C": "El resto"}
-    tot = float(par["sobrecosto"].sum())
-    celdas = []
-    for k in "ABC":
-        x = par[par["clase"] == k]
-        pct = float(x["sobrecosto"].sum()) / tot * 100 if tot else 0.0
-        celdas.append(f'<div style="border:1px solid #e3e8f0;border-radius:10px;padding:.6rem .8rem;background:#fff">'
-                      f'<span style="display:inline-block;width:22px;height:22px;border-radius:5px;background:{COLOR_CLASE[k]};color:#fff;text-align:center;line-height:22px;'
-                      f'font-weight:600;margin-right:.4rem">{k}</span><b>{nombres[k]}</b>'
-                      f'<div style="font-size:1.35rem;font-weight:600;margin-top:.3rem;color:{E.NAVY}">{_pl(len(x), "placa")}</div>'
-                      f'<div style="color:#667085;font-size:.85rem">{E.pesos(float(x["sobrecosto"].sum()))} de sobrecosto · {pct:.0f}%</div>'
-                      f'<div style="height:6px;background:#e9eef5;border-radius:99px;margin-top:.45rem"><div style="height:100%;width:{pct:.0f}%;background:{COLOR_CLASE[k]};border-radius:99px"></div></div></div>')
-    return '<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.7rem;margin:.3rem 0 .6rem">' + "".join(celdas) + "</div>"
-
-
-def _fig_pareto(par: pd.DataFrame, corte: float, sel: str, señales: dict, max_filas: int = 15):
-    """Barras = sobrecosto de cada placa (color = clase); en medio, el % acumulado con el corte de la clase A; a la derecha, tres columnas de puntos
-    con las señales de cada placa (Frec.: repite un concepto más que sus pares; Atíp.: tiene un gasto atípico; Tipo: gasta mucho más que su tipo)."""
-    d = par.head(max_filas)
-    f = go.Figure()
-    f.add_bar(y=d["placa"], x=d["sobrecosto"] / 1e6, orientation="h", xaxis="x", yaxis="y", name="Sobrecosto",
-              marker=dict(color=[COLOR_CLASE[c] for c in d["clase"]], opacity=[1 if (not sel or p == sel) else .35 for p in d["placa"]],
-                          line=dict(width=[2.5 if p == sel else 0 for p in d["placa"]], color=E.NAVY)),
-              text=[f"${v / 1e6:,.1f} M · {t}" for v, t in zip(d["sobrecosto"], d["tipo"].str.title())], textposition="outside", cliponaxis=False,
-              hovertemplate="<b>%{y}</b><br>$%{x:,.1f} M sobre lo típico de su tipo<extra></extra>")
-    f.add_scatter(y=d["placa"], x=d["acumulado"] * 100, xaxis="x2", yaxis="y", mode="lines+markers", name="% acumulado",
-                  line=dict(color=E.NAVY, width=1.5), marker=dict(size=9, color="#ffffff", line=dict(color=E.NAVY, width=2)),
-                  hovertemplate="<b>%{y}</b><br>%{x:.0f}% acumulado<extra></extra>")
-    f.add_shape(type="line", xref="x2", yref="paper", x0=corte * 100, x1=corte * 100, y0=0, y1=1, line=dict(color="#9aa7b8", width=1.5, dash="dash"))
-    sig = [("Frec.", "Repite un concepto más que las de su tipo", "frec"), ("Atíp.", "Tiene un gasto atípico", "atip"), ("Tipo", "Gasta mucho más que su tipo", "tipo")]
-    on_x, on_y, on_t, off_x, off_y = [], [], [], [], []
-    for p in d["placa"]:
-        for nombre, desc, k in sig:
-            if p in señales.get(k, set()):
-                on_x.append(nombre); on_y.append(p); on_t.append(desc)
-            else:
-                off_x.append(nombre); off_y.append(p)
-    f.add_scatter(x=off_x, y=off_y, xaxis="x3", yaxis="y", mode="markers", hoverinfo="skip", marker=dict(size=7, color="#e3e8f0"))
-    f.add_scatter(x=on_x, y=on_y, xaxis="x3", yaxis="y", mode="markers", marker=dict(size=12, color="#d03b3b"), text=on_t,
-                  hovertemplate="<b>%{y}</b><br>%{text}<extra></extra>")
-    f.update_layout(showlegend=False, bargap=.35,
-                    xaxis=dict(domain=[0, .5], visible=False, rangemode="tozero"),
-                    xaxis2=dict(domain=[.55, .76], range=[0, 105], ticksuffix="%", showgrid=False, anchor="y"),
-                    xaxis3=dict(domain=[.82, 1], type="category", categoryorder="array", categoryarray=[n for n, _, _ in sig], side="top",
-                                showgrid=False, anchor="y"),
-                    yaxis=dict(autorange="reversed", showgrid=False, type="category", automargin=True))
-    f = estilo_grafico(f, max(260, 32 * len(d) + 80))
-    f.update_layout(margin=dict(t=34))
-    return f
-
-
-VERIFICAR_VECES = 20        # un gasto de más de tantas veces lo habitual es más probable que sea un error de registro que un hallazgo
-
-
-def _fig_comparacion(at: pd.DataFrame, n: int = 8, minimo: float = 0.0):
-    """Gastos atípicos como comparación: en cada fila, la mediana del concepto (punto gris) y el gasto real (punto rojo), en escala logarítmica
-    para que un valor extremo no aplaste a los demás. Ordenados por cuánto exceden lo habitual en pesos; los de más de VERIFICAR_VECES van aparte."""
-    d = at.copy()
-    d["exceso"] = d["valor"] - d["mediana_concepto"]
-    d = d[d["valor"] >= minimo].sort_values("exceso", ascending=False).head(n)
-    if d.empty:
-        return None
-    et = [f"{r.placa} · {_sistema(r.concepto)} ({pd.Timestamp(r.fecha):%d/%m})" for r in d.itertuples()]
-    lx, ly = [], []
-    for e, m, v in zip(et, d["mediana_concepto"], d["valor"]):
-        lx += [m / 1e6, v / 1e6, None]
-        ly += [e, e, None]
-    raro = (d["veces_mediana"] >= VERIFICAR_VECES).tolist()
-    f = go.Figure()
-    f.add_scatter(x=lx, y=ly, mode="lines", line=dict(color="#9aa7b8", width=2), hoverinfo="skip", showlegend=False)
-    f.add_scatter(x=d["mediana_concepto"] / 1e6, y=et, mode="markers", name="Lo habitual (mediana del concepto)", marker=dict(size=10, color=E.COLOR_OTROS),
-                  hovertemplate="<b>%{y}</b><br>Mediana del concepto: $%{x:,.2f} M<extra></extra>")
-    f.add_scatter(x=d["valor"] / 1e6, y=et, mode="markers+text", name="Este gasto",
-                  marker=dict(size=12, color=["#ffffff" if r else "#d03b3b" for r in raro], line=dict(width=[2.5 if r else 0 for r in raro], color="#e8892c")),
-                  text=[f"${v / 1e6:,.1f} M · {k:.0f}×" + (" · verificar" if r else "") if k >= 10 else f"${v / 1e6:,.1f} M · {k:.1f}×"
-                        for v, k, r in zip(d["valor"], d["veces_mediana"], raro)], textposition="middle right", cliponaxis=False,
-                  hovertemplate="<b>%{y}</b><br>$%{x:,.2f} M<extra></extra>")
-    lo, hi = float(min(d["mediana_concepto"].min(), d["valor"].min())) / 1e6, float(d["valor"].max()) / 1e6
-    ticks = [t for t in (0.01, 0.1, 1, 10, 100, 1000) if lo / 3 <= t <= hi * 3]
-    f.update_xaxes(type="log", tickvals=ticks, ticktext=[f"${t:g} M".replace(".", ",") for t in ticks], range=[math.log10(lo / 2), math.log10(hi * 6)])
-    f.update_yaxes(autorange="reversed", showgrid=False, type="category", automargin=True)
-    f.update_layout(showlegend=True, legend=dict(orientation="h", y=-.18))
-    return estilo_grafico(f, max(220, 38 * len(d) + 90))
-
-
-def _fig_placa_tiempo(d: pd.DataFrame, at_p: pd.DataFrame):
-    """Intervenciones de UNA placa por fecha y valor (son pocas, así que se leen bien); los atípicos, en rojo."""
-    d = d[d["fecha"].notna() & (d["valor"] > 0)]
-    marca = set(zip(at_p["placa"], at_p["concepto"], at_p["fecha"]))
-    es_at = [(p, c, f_) in marca for p, c, f_ in zip(d["placa"], d["concepto"], d["fecha"])]
-    f = go.Figure()
-    for flag, nombre, color, tam in [(False, "Habitual", E.COLOR_OTROS, 9), (True, "Atípico", "#d03b3b", 12)]:
-        x = d[[e == flag for e in es_at]]
-        if x.empty:
-            continue
-        f.add_scatter(x=x["fecha"], y=x["valor"] / 1e6, mode="markers", name=nombre, marker=dict(size=tam, color=color),
-                      text=x["concepto"].map(_sistema), hovertemplate="<b>%{text}</b><br>%{x|%d/%m/%Y}<br>$%{y:,.2f} M<extra></extra>")
-    f.update_yaxes(title="Valor ($ M)", rangemode="tozero")
-    f.update_layout(showlegend=True, legend=dict(orientation="h", y=-.25))
-    return estilo_grafico(f, 250)
-
-
-N_REVISAR = 10
-
-
-def _novedades(S, mp: pd.DataFrame):
-    """Placas que se salen de lo normal FRENTE A LAS DE SU MISMO TIPO: repiten un concepto más que sus pares, tienen un gasto atípico o gastan
-    mucho más que la mediana de su tipo. Usa SOLO movimientos con concepto clasificado del periodo seleccionado."""
-    import flota_hallazgos as H
-    tipos = {n["placa"]: (_categoria_placa(S, n) if _categoria_placa(S, n) != SIN_CONCEPTO else "") for n in L.arbol_placas(S.vistas)}
-    with st.container(key="mt_card_novedades"):
-        titulo_tarjeta("Placas que se salen de lo normal", f"{S.escenario} · {S.hasta}. Cada placa se compara con las de su mismo tipo de vehículo, "
-                       "solo con gastos de concepto clasificado.")
-        with st.expander("Ajustar criterios", icon=":material/tune:"):
-            minimo = st.selectbox("Mínimo de intervenciones del mismo concepto para compararlo", [2, 3, 4, 5], index=1, key="mt_nov_min",
-                                  format_func=lambda x: f"{x} intervenciones",
-                                  help="Además debe ser al menos el doble de lo típico de su tipo (mediana de las placas del tipo que tuvieron el concepto).")
-            val_min = st.number_input("Valor mínimo de un gasto atípico ($)", min_value=0, value=0, step=500000, key="mt_nov_min_valor",
-                                      help="Oculta del gráfico de atípicos los gastos menores a este valor (0 = sin mínimo). Sirve para dejar fuera lo que no pesa en pesos.")
-        R = H.analizar(mp, tipos, L.PENDIENTE, CONCEPTO_OTROS, L.SIN_PLACA, minimo=minimo)
-        cob, iv = R["cobertura"], R["intervenciones"].copy()
-        if cob["total"] <= 0 or iv.empty:
-            st.caption("Aún no hay movimientos con concepto clasificado en este periodo para analizar.")
+def _card_referencias(S, mv: pd.DataFrame):
+    """Las 5 referencias de mayor participación en el valor total de mantenimiento de la vista (misma base que los indicadores), con un
+    selector para consultar cada una. Se recalcula con el estado, la placa, el escenario y el corte."""
+    top, total, sin_ref = L.referencias_top(mv)
+    with st.container(key="mt_card_refs"):
+        titulo_tarjeta(f"Las {L.N_REFERENCIAS} referencias de mayor participación en el mantenimiento",
+                       f"{S.escenario} · ejecutado {S.hasta}" + (f" · placa {S.placa}" if S.placa else "")
+                       + ". % = valor de la referencia ÷ ejecutado total de mantenimiento de esta vista.")
+        if top.empty:
+            st.caption("No hay movimientos con referencia (SISPO) en esta vista.")
             return
-        if not cob["concilia"]:
-            st.error("La base del análisis no concilia con los movimientos de origen: revisa antes de usar estos hallazgos.")
-        sin_analizar = cob["pendiente"] + cob["otros"] + cob["sin_placa"]
-        cubre = cob["analizado"] / cob["total"]
-        if cubre < 0.7:
-            st.html(f'<div style="border-left:4px solid #e8892c;background:#fff7ed;border-radius:0 8px 8px 0;padding:.45rem .9rem;margin:.2rem 0 .5rem">'
-                    f'Este análisis cubre el <b>{cubre * 100:.0f}%</b> del gasto de placas ({E.pesos(cob["analizado"])} de {E.pesos(cob["total"])}). '
-                    f'Quedan {E.pesos(cob["pendiente"])} pendientes de clasificar, {E.pesos(cob["otros"])} en «OTROS» y {E.pesos(cob["sin_placa"])} sin placa: '
-                    'las conclusiones son sobre la parte clasificada.</div>')
-        al = R["alertas"]
-        señales = {"frec": set(R["frecuencia"]["placa"]), "atip": set(R["atipicos"]["placa"]), "tipo": set(R["desproporcion"]["placa"])}
-        sel_p = st.session_state.get("mt_nov_placa", "")
-        sel_p = sel_p if sel_p in set(iv["placa"]) else ""
-
-        # 1) dónde se concentra el sobrecosto frente a su tipo (Pareto A/B/C) y qué señales tiene cada placa
-        par = R["pareto"].copy()
-        if par.empty:
-            st.caption("No hay placas por encima de lo típico de su tipo (o no hay tipos con suficientes placas para comparar).")
-        else:
-            corte = st.slider("Corte de la clase A (% del sobrecosto)", 50, 95, 80, 5, key="mt_nov_corte",
-                              help="La clase A reúne las placas que, ordenadas de mayor a menor, explican ese % del sobrecosto. B llega al 95% y C es el resto.") / 100
-            par["clase"] = H.clase_pareto(par, corte)
-            nA = int((par["clase"] == "A").sum())
-            st.html(_html_clases(par, corte, iv["placa"].nunique()))
-            st.plotly_chart(_fig_pareto(par, corte, sel_p, señales), width="stretch", config={"displayModeBar": False}, key="mt_nov_pareto")
-            st.html(f'<div><b style="color:{COLOR_CLASE["A"]}">{corte * 100:.0f}%</b> del sobrecosto lo explican <b>{_pl(nA, "placa")}</b> de '
-                    f'{iv["placa"].nunique()} con gasto clasificado. <span style="color:#667085">Sobrecosto = gasto clasificado de la placa menos la mediana de las '
-                    f'de su tipo (solo si es positivo); no es ejecución menos presupuesto. Puntos rojos: Frec. = repite un concepto más que las de su tipo; '
-                    f'Atíp. = tiene un gasto atípico; Tipo = gasta mucho más que su tipo.</span></div>')
-
-        # 2) selector de placa -> ficha
-        orden = list(dict.fromkeys(list(par["placa"]) + list(al["placa"]) + list(R["atipicos"]["placa"])))
-        if orden:
-            etiqueta = {p_: f"{p_} · {tipos.get(p_, '') or 'sin tipo'}" for p_ in orden}
-            st.selectbox("Ver la ficha de una placa", ["", *orden], key="mt_nov_placa", format_func=lambda x: "Elegir placa…" if x == "" else etiqueta[x])
-
-        # 3) gastos atípicos: cuánto se alejan de lo habitual
-        st.markdown("**Gastos atípicos**")
-        fig_c = _fig_comparacion(R["atipicos"], 8, float(val_min)) if len(R["atipicos"]) else None
-        if fig_c is None:
-            st.caption("Ningún gasto se sale de lo habitual de su concepto con los criterios actuales."
-                       + (" Prueba bajando el valor mínimo." if val_min and len(R["atipicos"]) else ""))
-        else:
-            n_at, n_mostrados = len(R["atipicos"][R["atipicos"]["valor"] >= val_min]), min(8, len(R["atipicos"][R["atipicos"]["valor"] >= val_min]))
-            st.caption(f"{_pl(n_at, 'intervención', 'intervenciones')} muy por encima de lo habitual de su concepto"
-                       + (f"; se muestran las {n_mostrados} que más lo exceden en pesos" if n_at > n_mostrados else "")
-                       + f". Escala logarítmica: cada marca es 10 veces la anterior. Más de {VERIFICAR_VECES}× conviene verificar si es un error de registro. "
-                       "Son observaciones; no implican una falla.")
-            st.plotly_chart(fig_c, width="stretch", config={"displayModeBar": False}, key="mt_nov_comp")
-            if len(R["atipicos"]) and S.es_admin:
-                st.caption("La lista completa de atípicos está en el Excel de hallazgos.")
-
-        if sel_p:
-            with st.container(border=True):
-                _panel_placa(sel_p, tipos.get(sel_p, ""), iv, R, tipos)
-        st.caption(f"Base: {E.pesos(cob['analizado'])} clasificados ({_pl(len(iv), 'intervención', 'intervenciones')}); fuera del análisis {E.pesos(sin_analizar)} "
-                   f"({sin_analizar / cob['total'] * 100:.0f}% del total). Una intervención = placa + concepto + fecha. El tipo «lo típico» solo se calcula "
-                   f"con {H.MIN_PLACAS_TIPO} o más placas del tipo.")
-        if S.es_admin:
-            st.download_button("Descargar hallazgos (Excel)", lambda: _excel_hallazgos(R, str(S.hasta)),
-                               "hallazgos_flota_" + str(S.hasta).replace(" ", "_").replace("–", "-") + ".xlsx", icon=":material/download:",
-                               key="mt_dl_hallazgos", help="Resumen, hallazgos y la base de intervenciones de la que salen, para verificar cada cifra.")
+        opciones = list(top["referencia"])
+        _limpiar_sel("mt_ref_sel", opciones)
+        por_ref = {r.referencia: r for r in top.itertuples()}
+        st.html(E.lista_participacion([(f"{r.referencia} · {r.articulo}", float(r.ejecutado)) for r in top.itertuples()], total=total, formato=E.pesos))
+        sel = st.selectbox("Consultar una referencia", opciones, key="mt_ref_sel",
+                           format_func=lambda c: f"{c} · {por_ref[c].articulo} — {E.pesos(float(por_ref[c].ejecutado))} ({E.pct_txt(float(por_ref[c].participacion))})")
+        _detalle_referencia(S, mv, por_ref[sel])
+        cubre = float(top["ejecutado"].sum())
+        st.caption(f"Las {len(top)} referencias suman {E.pesos(cubre)} ({E.pct_txt(cubre / total if total else 0)}) de {E.pesos(total)}. "
+                   f"{E.pesos(sin_ref)} ({E.pct_txt(sin_ref / total if total else 0)}) son movimientos sin referencia (SAP sin detalle de SISPO): "
+                   "cuentan en el total, pero no en ninguna referencia.")
 
 
 def _tab_flota(S):
-    """Flota y Equipo de transporte. TODOS los perfiles ven la tabla por concepto de gasto (concepto -> movimientos), los indicadores,
-    los conceptos generales y el gráfico, con los datos que su perfil puede ver (cada gerencia, solo lo suyo). Solo el administrador
-    tiene además la carga mensual de SISPO, el filtro/vista por placa, la auditoría y la reclasificación."""
+    """Flota y Equipo de transporte: indicadores, las 5 referencias de mayor participación (con su detalle), las 10 placas con mayor sobre
+    ejecución y la ejecución por tipo de vehículo, con los datos que el perfil puede ver. Solo el administrador tiene además la carga
+    mensual de SISPO, la auditoría de movimientos y las descargas técnicas."""
     if S.es_admin and _tecnico():
         _sispo_panel(S)                                 # estado del SISPO aplicado: es técnico, vive en Administración
     v = S.vistas
-    ppc = v["por_placa_concepto"]
-    opciones = sorted(set(ppc["concepto"]))
-    _limpiar_multi("mt_f_concepto", opciones)
     with st.container(key="mt_card_filtros_placas"):
-        f1, f2 = st.columns([1.6, 1.4], vertical_alignment="bottom")
-        conc_f = f1.multiselect("Concepto de gasto", opciones, placeholder="Todos los conceptos de gasto", key="mt_f_concepto",
-                                help="Llantas, aceite, frenos… Con este filtro (o con una placa) no se muestran los conceptos "
-                                     "generales, que no tienen placa ni concepto de gasto.")
-        est_f = f2.multiselect("Estado de ejecución", ESTADOS, placeholder="Todos los estados", key="mt_f_estado")
-    nodos, g_gen, cats = _flota_datos(S, conc_f, est_f)
-    g_gen = _sin_ceros(g_gen)                           # los conceptos generales en 0 (presupuesto y ejecución) tampoco se muestran
+        f1, _ = st.columns([1.4, 1.6], vertical_alignment="bottom")
+        est_f = f1.multiselect("Estado de ejecución", ESTADOS, placeholder="Todos los estados", key="mt_f_estado")
+    nodos, g_gen, cats = _flota_datos(S, est_f)
+    g_gen = _sin_ceros(g_gen)                           # los gastos generales en 0 (presupuesto y ejecución) tampoco se muestran
     # «Otras placas sin ejecución» se abre sola cuando la persona busca justamente esas placas (una placa o el estado «Sin ejecución»)
     S.abrir_otras = bool(S.placa) or bool(est_f and set(est_f) <= {"Sin ejecución"})
     t_cats = _df_categorias(cats)
     tot = t_cats.iloc[-1] if len(t_cats) else dict(presupuesto=0.0, ejecutado=0.0, movimientos=0)
     _kpis(float(tot["presupuesto"]), float(tot["ejecutado"]), int(tot["movimientos"]), S.hasta,
           _sub_pres(S, f"{S.escenario}") + (f" · placa {S.placa}" if S.placa else ""))
-    mp, mg = _movs(S, L.AMB_PLACAS), _movs(S, L.AMB_GEN)
-    pend = mp[mp["concepto"] == L.PENDIENTE]
-    if not pend.empty:
-        st.warning(f"{len(pend)} movimientos por {E.pesos(pend['valor'].sum())} están pendientes de clasificación: siguen "
-                   "sumando en la ejecución, pero no en ningún concepto de gasto. "
-                   + ("Asígnalos abajo, en «Reclasificación de movimientos»." if S.es_admin else "El administrador los clasifica."),
-                   icon=":material/rule:")
     if S.placa:
-        st.info(f"Con la placa **{S.placa}** seleccionada no se muestran los conceptos generales: son gastos de la operación y no "
+        st.info(f"Con la placa **{S.placa}** seleccionada no se muestran los gastos generales: son gastos de la operación y no "
                 "se atribuyen a ninguna placa.", icon=":material/info:")
-    # El administrador ve solo «Por placa» en la página; el detalle por concepto de gasto (con sus descargas) queda en Administración y para
-    # los perfiles sin nivel de placa.
-    vista = "Por placa" if (S.es_admin and not _tecnico()) else "Por concepto de gasto"
-    m = mp[mp["concepto"].isin(conc_f)] if conc_f else mp
-    # conceptos de gasto con filtros aplicados, sin los que no tienen presupuesto, ejecución ni movimientos (todo en 0: no dicen nada).
-    # Alimenta la tabla por concepto de gasto y el gráfico.
-    t = _sin_ceros(v["por_concepto"][v["por_concepto"]["tipo_concepto"].isin([L.AMB_PLACAS, "Pendiente"])])
-    if conc_f:
-        t = t[t["concepto"].isin(conc_f)]
-    if est_f:
-        t = t[t["estado"].isin(est_f)]
-    if vista != "Por placa":                           # la tarjeta «Presupuesto y ejecución por placa» ya no se muestra en la página
-        with st.container(key="mt_card_conc"):
-            titulo_tarjeta("Presupuesto y ejecución por concepto de gasto",
-                           f"{S.escenario} · ejecutado {S.hasta}" + (f" · solo la placa {S.placa}" if S.placa else " · todas las placas")
-                           + " · concepto de gasto → movimiento")
-            abrir = _toggle_abrir(S, "mt_abrir_conc", "Desplegar movimientos", hondo=1)
-            _aviso_arbol(m)
-            st.html(_html_concepto(S, t, m, abrir, "Concepto de gasto / movimiento"))
-            with st.expander("Ver como tabla", icon=":material/table:"):
-                _tabla(t, 420)
-            # descarga: todos los movimientos de los conceptos que se ven (con los filtros de concepto, estado y placa); si los
-            # conceptos generales se ven, también van (columna «Ámbito»), así el Excel suma lo mismo que el indicador de ejecución
-            conceptos_vis = set(t["concepto"])
-            md = m[m["concepto"].isin(conceptos_vis)]
-            if len(g_gen):
-                md = pd.concat([md, mg[mg["concepto"].isin(set(g_gen["concepto"]))]], ignore_index=True)
-            nombre_xl = "movimientos_por_concepto_de_gasto_" + str(S.hasta).replace(" ", "_") + (f"_{S.placa}" if S.placa else "") + ".xlsx"
-            if _tecnico():
-              st.download_button(f"Descargar movimientos ({len(md):,})".replace(",", "."), lambda: _excel_movs_concepto(
-                                   pd.concat([t.assign(ambito=L.AMB_PLACAS), g_gen.assign(ambito=L.AMB_GEN)], ignore_index=True), md), nombre_xl,
-                               icon=":material/download:", key="mt_dl_mov_concepto", disabled=md.empty,
-                               help="Un renglón por movimiento, con su concepto de gasto, placa, documento, proveedor y texto: una hoja con todos, "
-                                    "UNA HOJA POR MES, el resumen por concepto y el resumen concepto × mes. Respeta los filtros de concepto, "
-                                    "estado y placa.")
-            st.caption("Cada concepto de gasto se abre en los movimientos clasificados en él (la placa de cada uno va como etiqueta"
-                       + ("; para ver el detalle por placa usa la vista «Por placa»" if S.es_admin else "") + "). «Pendiente» = movimientos "
-                       "sin concepto asignado.")
+    mp, mg = _movs_vista(S, nodos, g_gen)
+    mv = pd.concat([mp, mg], ignore_index=True)
+    _card_referencias(S, mv)
+    if len(g_gen):                                      # los gastos generales no tienen placa: un solo total, para que nada quede fuera de los indicadores
+        st.caption(f"Los indicadores incluyen {E.pesos(float(g_gen['ejecutado'].sum()))} ejecutados en gastos generales sin placa "
+                   f"(presupuesto {E.pesos(float(g_gen['presupuesto'].sum()))}): gastos de la operación que no se atribuyen a ninguna placa.")
     if _tecnico():
         nombre_inf = "ejecucion_vs_presupuesto_por_mes_" + str(S.hasta).replace(" ", "_").replace("–", "-") + (f"_{S.placa}" if S.placa else "") + ".xlsx"
-        st.download_button("Descargar informe de placas (ejecución vs presupuesto por mes)", lambda: _excel_informe_meses(S, t, g_gen, m, mg, conc_f, est_f),
-                           nombre_inf, icon=":material/download:", key="mt_dl_informe_meses", disabled=t.empty and g_gen.empty,
-                           help="Las tablas de esta página (por concepto de gasto" + (", por placa y por placa y concepto" if S.es_admin else "") +
-                                ") con presupuesto, ejecución de CADA mes por separado (p. ej. septiembre y octubre), variación y % de ejecución. "
-                                "No trae el acumulado. Respeta los filtros de concepto, estado y placa.")
-    if len(g_gen):                                      # los conceptos generales no tienen placa: se ven aparte, así nada queda fuera de la pestaña
-        with st.expander(f"Conceptos generales, sin placa ({len(g_gen)})", icon=":material/category:"):
-            _aviso_arbol(mg)
-            st.html(_html_generales(S, g_gen, mg, _toggle_abrir(S, "mt_abrir_gen", "Desplegar movimientos", hondo=1)))
-            st.caption("Gastos de la operación que no se atribuyen a ninguna placa (In House, grúa, lavado…). Suman en los indicadores "
-                       "de arriba, pero no en la tabla por concepto de gasto ni por placa.")
-    if S.es_admin and not (conc_f or est_f or S.placa):
+        st.download_button("Descargar informe de placas (ejecución vs presupuesto por mes)", lambda: _excel_informe_meses(S, nodos, mp, mg, g_gen, mv),
+                           nombre_inf, icon=":material/download:", key="mt_dl_informe_meses", disabled=not nodos and g_gen.empty,
+                           help="Por placa y gastos generales, con presupuesto, ejecución de CADA mes por separado (p. ej. septiembre y octubre), variación "
+                                "y % de ejecución, más las 5 referencias de mayor participación. No trae el acumulado. Respeta los filtros de estado y placa.")
+    if S.es_admin and not (est_f or S.placa):
         r = v["resumen"]
         esperado = r.loc[r["ambito"].isin([L.AMB_PLACAS, L.AMB_GEN]), ["presupuesto", "ejecutado"]].sum()
         dp, de = tot["presupuesto"] - esperado["presupuesto"], tot["ejecutado"] - esperado["ejecutado"]
@@ -1863,28 +976,23 @@ def _tab_flota(S):
     opc_mes = [0, *range(L.desde_mes(S.cfg), S.hasta_mes + 1)]
     with st.container(key="mt_card_tipo_veh"):
         titulo_tarjeta("Las 10 placas con mayor sobre ejecución",
-                       "Sobre ejecución = ejecutado − presupuesto (solo placas que se pasaron), de mayor a menor. Cada placa se abre en sus 3 conceptos "
-                       "de mayor ejecución y «Otros» (el resto, que se abre en sus conceptos); cada concepto, en sus movimientos.")
+                       "Sobre ejecución = ejecutado − presupuesto (solo placas que se pasaron), de mayor a menor. Cada placa se abre en sus movimientos.")
         mes_sel = st.selectbox("Mes", opc_mes, index=len(opc_mes) - 1 if len(opc_mes) > 1 else 0, key="mt_mes_informe_recl",
                                format_func=lambda x: f"Periodo seleccionado ({S.hasta})" if x == 0 else f"{MESES_L[x - 1].capitalize()} {S.cfg['anio']}",
-                               help="Un mes: la ejecución de ese mes contra su presupuesto (el de cada placa y concepto se prorratea con el peso del mes en el "
-                                    "presupuesto mensual de Flota). Este Top 10, la tabla por tipo de vehículo y el Excel usan el mismo mes y las mismas cifras.")
+                               help="Un mes: la ejecución de ese mes contra su presupuesto (el de cada placa se prorratea con el peso del mes en el "
+                                    "presupuesto mensual de Flota). Este Top 10 y la tabla por tipo de vehículo usan el mismo mes y las mismas cifras.")
         S_m, mp_m = _vista_mes(S, mes_sel)
-        nodos_m, g_m, cats_m = _flota_datos(S_m, conc_f, est_f)
+        nodos_m, g_m, cats_m = _flota_datos(S_m, est_f)
         g_m = _sin_ceros(g_m)
         cats_m = _categorias(S_m, nodos_m, g_m)
         top = _top_sobre(nodos_m)
         if top:
-            placas_top = {x["placa"] for x in top}
-            mov_top = mp_m[mp_m["placa"].isin(placas_top)]
-            abrir = _toggle_abrir(S, "mt_abrir_top_sobre", "Desplegar conceptos", hondo=2)
-            filas = [_encabezado_arbol("Placa / concepto de gasto / movimiento")] + _bloques_placa_top3(
-                S_m, top, _agrupar(mov_top, ["placa", "concepto"]), len(mov_top) <= MAX_MOV_ARBOL, abrir)
+            mov_top = mp_m[mp_m["placa"].isin({x["placa"] for x in top})]
+            abrir = _toggle_abrir(S, "mt_abrir_top_sobre", "Desplegar movimientos", hondo=1)
+            filas = [_encabezado_arbol("Placa / movimiento")] + _bloques_placa(
+                S_m, top, _agrupar(mov_top, ["placa"]), len(mov_top) <= MAX_MOV_ARBOL, 0, abrir, agrupar=False)
             tp, te, tm = _totales(top)
             st.html(_cierre(filas, tp, te, tm))
-            dp_, de_ = _cuadra_top3(top)
-            if abs(dp_) >= 1 or abs(de_) >= 1:
-                st.error(f"Los 3 conceptos principales + «Otros» no suman el total de las placas: presupuesto {E.pesos(dp_)}, ejecutado {E.pesos(de_)}.")
             tot_sobre = sum(float(x["ejecutado"]) - float(x["presupuesto"]) for x in nodos_m
                             if x["placa"] != L.SIN_PLACA and float(x["ejecutado"]) - float(x["presupuesto"]) > 0.5)
             st.caption(f"{_pl(len(top), 'placa')} de {sum(1 for x in nodos_m if x['placa'] != L.SIN_PLACA and float(x['ejecutado']) - float(x['presupuesto']) > 0.5)} "
@@ -1893,24 +1001,17 @@ def _tab_flota(S):
                        + ("Sin presupuesto cargado para el mes: la sobre ejecución es igual a lo ejecutado. " if not any(float(x["presupuesto"]) for x in top) else ""))
         else:
             st.caption("Ninguna placa supera su presupuesto en este periodo (o aún no hay presupuesto ni ejecución por placa).")
-        if S.es_admin:                                  # trae detalle de SISPO de todas las gerencias: solo administrador
-            st.download_button("Descargar informe reclasificado (Excel)", lambda: _excel_informe_reclasificado(S, mes_sel),
-                               "ejecucion_reclasificada_" + (f"{MESES_L[mes_sel - 1]}_{S.cfg['anio']}" if mes_sel else str(S.hasta).replace(" ", "_").replace("–", "-")) + ".xlsx",
-                               icon=":material/download:", key="mt_dl_informe_reclasificado", disabled=S.mov_todos.empty,
-                               help="El informe por mes, sin filtros, con todo lo que no quedó en un concepto del presupuesto como «OTROS» (sin presupuesto), "
-                                    "saldo y % de avance con fórmulas, y las hojas «Resumen», «Reclasificación» y «Pendientes por referencia». Usa el mes elegido arriba.")
     with st.container(key="mt_card_tipos"):
         titulo_tarjeta("Ejecución por tipo de vehículo",
-                       f"{S_m.escenario} · ejecutado {S_m.hasta}. Cada tipo se abre en sus placas y cada placa, en sus conceptos de gasto "
-                       "(y cada concepto, en sus movimientos). Usa el mes elegido arriba.")
+                       f"{S_m.escenario} · ejecutado {S_m.hasta}. Cada tipo se abre en sus placas y cada placa, en sus movimientos. "
+                       "Usa el mes elegido arriba.")
         if any(c["presupuesto"] != 0 or c["ejecutado"] != 0 for c in cats_m):
-            abrir_t = _toggle_abrir(S, "mt_abrir_tipos", "Desplegar placas", hondo=3)
+            abrir_t = _toggle_abrir(S, "mt_abrir_tipos", "Desplegar placas", hondo=2)
             st.html(_html_tipos(S_m, cats_m, mp_m, abrir_t))
             _participacion([(c["nombre"], c["ejecutado"]) for c in cats_m if c["ejecutado"] > 0], "Participación de cada tipo de vehículo en lo ejecutado")
         else:
             st.caption("Aún no hay presupuesto ni ejecución por tipo de vehículo.")
-    _novedades(S, mp)
-    _auditoria(S, pd.concat([m, mg]) if not (S.placa or conc_f) else m, "flota", "mantenimiento_flota")
+    _auditoria(S, mv if not S.placa else mp, "flota", "mantenimiento_flota")
 
 
 GRUPO_CON, GRUPO_SIN = "Placas con presupuesto", "Otras placas"
@@ -1969,8 +1070,7 @@ def _ts_concepto(S, concepto: str, k: str):
             st.html(_html_grupos_ts(S, [(GRUPO_CON, con), (GRUPO_SIN, sin)], e, abrir, "Grupo / placa / detalle", concepto))
             st.caption("De entrada solo se ven los dos grupos; cada uno se abre en sus placas y cada placa en su presupuesto mes a mes "
                        "(en cursiva) y en los movimientos que componen su ejecución. «SIN PLACA IDENTIFICADA» (dentro de "
-                       f"«{GRUPO_SIN}»): movimientos cuyo texto no trae una placa del listado oficial; asígnales la placa en "
-                       "«Reclasificación de movimientos».")
+                       f"«{GRUPO_SIN}»): movimientos cuyo texto no trae una placa del listado oficial.")
     pm = S.ts_scen[S.ts_scen["concepto"] == concepto]
     if S.placa:
         pm = pm[pm["placa"] == S.placa]
@@ -1985,8 +1085,6 @@ def _pesos2(c) -> str:
     """Centavos (o pesos con decimales) en formato colombiano: 1.053.124.780,14"""
     v = float(c)
     return f"{v:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
-
-
 
 
 def _sispo_cargar_maestro(ctx, m: pd.DataFrame, reemplazar: bool, archivo: str):
@@ -2097,8 +1195,6 @@ def _sispo_reasignar(ctx, empresa: str, periodo: int, cuenta: str, maestro: pd.D
     return cambios, n_pend
 
 
-
-
 def _excel_historico_sispo(ctx) -> bytes:
     """Histórico acumulado del SISPO aplicado: TODAS las compañías, periodos y cuentas que hay en la base (mtto_sispo_lineas /
     mtto_sispo_periodo). Se arma al momento de descargar, así siempre trae lo último y crece con cada periodo que se aplica. Hojas:
@@ -2128,36 +1224,6 @@ def _excel_historico_sispo(ctx) -> bytes:
                               "fecha": "Aplicado", "n_lineas": "Salidas", "n_pendientes": "Pendientes", "valor_sispo": "Valor SISPO",
                               "valor_sap": "Valor SAP", "diferencia": "Diferencia", "estado": "Estado", "n_reemplazados": "Mov. SAP reemplazados"})
     return excel_hojas({"Histórico SISPO": hist, "Resumen": res, "Periodos aplicados": per})
-
-
-def _excel_movs_concepto(t: pd.DataFrame, mov: pd.DataFrame) -> bytes:
-    """Excel de los movimientos que componen la tabla por concepto de gasto (los mismos filtros que se ven en pantalla). Hojas:
-    «Movimientos» (todos, un renglón por movimiento), UNA HOJA POR MES con los movimientos de ese mes, «Resumen por concepto» y
-    «Resumen por mes» (concepto × mes). «Valor» conserva el signo de SAP, igual que la columna «Ejecutado»."""
-    nombres = {"empresa": "Compañía", "ambito": "Ámbito", "concepto": "Concepto de gasto", "placa": "Placa", "fecha": "Fecha",
-               "documento": "Documento", "tercero": "Proveedor / tercero", "texto": "Texto original", "codigo_articulo": "Referencia (SISPO)",
-               "articulo": "Artículo (SISPO)", "cantidad": "Cantidad", "valor": "Valor", "origen": "Clasificado por",
-               "cuenta_nombre": "Cuenta", "cc_nombre": "Centro de coste", "llave": "ID del movimiento"}
-    d = mov.copy()
-    if "fecha" in d:
-        d["fecha"] = pd.to_datetime(d["fecha"], errors="coerce").dt.date
-    d = d.sort_values(["concepto", "fecha"], na_position="last") if {"concepto", "fecha"} <= set(d.columns) else d
-    cols = [c for c in nombres if c in d.columns]
-    r = t[[c for c in ("ambito", "concepto", "presupuesto", "ejecutado", "saldo", "pct", "estado", "movimientos") if c in t.columns]].rename(columns={
-        "ambito": "Ámbito", "concepto": "Concepto de gasto", "presupuesto": "Presupuesto", "ejecutado": "Ejecutado", "saldo": "Saldo", "pct": "% ejecución",
-        "estado": "Estado", "movimientos": "Movimientos"})
-    hojas = {"Movimientos": d[cols].rename(columns=nombres)}
-    if {"anio", "mes", "valor", "concepto"} <= set(d.columns) and len(d):
-        d = d.assign(_per=pd.to_numeric(d["anio"], errors="coerce").fillna(0).astype(int) * 100 + pd.to_numeric(d["mes"], errors="coerce").fillna(0).astype(int))
-        etiqueta = lambda per: f"{MESES_L[per % 100 - 1].capitalize()} {per // 100}" if 1 <= per % 100 <= 12 else f"Periodo {per}"
-        for per in sorted(d["_per"].unique()):                  # una hoja por mes, en orden cronológico
-            hojas[etiqueta(per)] = d[d["_per"] == per][cols].rename(columns=nombres)
-        piv = d.pivot_table(index="concepto", columns="_per", values="valor", aggfunc="sum", fill_value=0.0)
-        piv.columns = [etiqueta(c) for c in piv.columns]
-        piv["Total"] = piv.sum(axis=1)
-        hojas["Resumen por mes"] = piv.reset_index().rename(columns={"concepto": "Concepto de gasto"})
-    hojas["Resumen por concepto"] = r
-    return excel_hojas(hojas)
 
 
 def _catalogos_cuentas(S) -> dict:
@@ -2419,8 +1485,8 @@ def _sispo_ejecutar(ctx, ev: dict, empresa: str, periodo: int, archivo: str, ops
 
 
 def datos_placas(ctx, empresa: str, anio: int, mes: int, version=None):
-    """Para la presentación: la flota de UN mes por placa y por concepto, con los mismos cálculos de la pantalla de Flota (mismo
-    SISPO aplicado, reclasificaciones y presupuesto del mes prorrateado). Devuelve (vistas, escenario) o (None, motivo)."""
+    """Para la presentación: la flota de UN mes por placa y por referencia, con los mismos cálculos de la pantalla de Flota (mismo
+    SISPO aplicado y presupuesto del mes prorrateado). Devuelve (vistas, escenario) o (None, motivo)."""
     esc = P.escenario_para(anio, mes, version)
     if esc is None:
         return None, f"no hay un escenario presupuestal de Flota que cubra {MESES_L[int(mes) - 1]} de {anio}" + (f" con el {P.etiqueta(version)}" if version else "")
@@ -2635,8 +1701,8 @@ def _sispo_resultado(S, a: dict, archivo: str, maestro: pd.DataFrame, up=None):
         with st.expander(f"Salidas de {L.SISPO_CUENTA} sin placa identificada ({len(sinp)})", icon=":material/help:"):
             g = sinp.groupby(["centro_costo", "placa_estado"]).agg(salidas=("id_kardex", "size"), valor=("costo_con_iva", "sum")).reset_index()
             st.dataframe(g, hide_index=True, width="stretch", column_config={"valor": st.column_config.NumberColumn(format="accounting")})
-            st.caption("Los códigos de centro de costos (DB…) no se toman como placa. Se conservan en «SIN PLACA IDENTIFICADA» y puedes "
-                       "asignarles la placa en «Reclasificación de movimientos».")
+            st.caption("Los códigos de centro de costos (DB…) no se toman como placa. Se conservan en «SIN PLACA IDENTIFICADA» y se "
+                       "pueden revisar con quien administra la base de placas.")
 
     # ---- aplicar
     st.markdown("**4. Aplicar**")
@@ -3640,7 +2706,7 @@ def _mostrar(ctx, tecnico: bool = False):
     else:
         with st.expander("Descargas de ejecución · Archivo de ejecución e informe de placas", icon=":material/download:", expanded=True):
             _descarga_soporte(S)
-            st.caption("El informe de placas (ejecución vs presupuesto por mes, con hojas por concepto, por placa y por placa y concepto) "
+            st.caption("El informe de placas (ejecución vs presupuesto por mes, por placa y con las 5 referencias de mayor participación) "
                        "está en «Detalle de Flota», más abajo.")
         for e_, (np_, ne_, ve_) in S.contenedores_omitidos.items():
             if np_ or ne_:
@@ -3663,8 +2729,6 @@ def _mostrar(ctx, tecnico: bool = False):
 
     # lo que sigue es técnico y solo del administrador: vive en Administración (la lógica de cada función lo vuelve a exigir)
     if es_admin and _tecnico():
-        _reclasificacion(S)
-        _avanzado(S, reglas, bool(reglas_db.empty))
         with st.expander("¿Qué sub-rubros hay en la base?", icon=":material/search:"):
             _diagnostico(pd.concat([d.ppto_base for d in datos_e.values()], ignore_index=True),
                          pd.concat([d.ejec for d in datos_e.values()], ignore_index=True))
@@ -3709,7 +2773,7 @@ def _verificar_logica() -> bool:
 
 
 def admin_revision_tecnica(ctx):
-    """Administración: lo técnico de Mantenimiento (validaciones, estado de cargas, SISPO aplicado, reclasificación, reglas y descargas
+    """Administración: lo técnico de Mantenimiento (validaciones, estado de cargas, SISPO aplicado y descargas
     de control). Usa los mismos cálculos que la página del módulo."""
     if not ctx.es_admin:
         return
