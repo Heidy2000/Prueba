@@ -11,6 +11,8 @@ mayores variaciones del mes y son un punto de partida).
     datos, avisos = presentacion.generar(leer, "ALDC", 2026, 9, "8+4")
 """
 import copy
+import math
+import re
 from io import BytesIO
 from pathlib import Path
 
@@ -20,7 +22,7 @@ from pptx.chart.data import CategoryChartData
 from pptx.dml.color import RGBColor
 from pptx.enum.chart import XL_CHART_TYPE, XL_LABEL_POSITION, XL_LEGEND_POSITION, XL_TICK_LABEL_POSITION
 from pptx.enum.shapes import MSO_SHAPE
-from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
+from pptx.enum.text import MSO_ANCHOR, MSO_AUTO_SIZE, PP_ALIGN
 from pptx.oxml.ns import qn
 from pptx.util import Emu, Pt
 
@@ -43,6 +45,9 @@ F_TIT, F_TXT = "Futura Ultra-Bold", "Futura Light"
 NAVY, AZUL, NARANJA, ROJO, VERDE = "1F3864", "0070C0", "F38E28", "A5281B", "2E7D32"
 GRIS, NEGRO, BLANCO, AZUL_TXT, GRIS_OSC = "F4F5F7", "000000", "FFFFFF", "003A5D", "A6A6A6"
 VERDE_BAR, ROJO_BAR = "4CAF50", "E53935"
+# Paleta de los gráficos (UNA sola): referencia/presupuesto/año anterior = AZUL, ejecución/actual = NARANJA, tercera serie = NAVY; las
+# variaciones usan solo VERDE_BAR (a favor) y ROJO_BAR (en contra). Una serie sola va en AZUL (el mes en curso, en NARANJA).
+PALETA = (AZUL, NARANJA, NAVY, "5B9BD5", "F8B878", GRIS_OSC)
 VERDE_CL, ROJO_CL = "A5E6A8", "FFB4A9"            # sobre fondo azul oscuro
 ANCHO, ALTO = 18288000, 10287000
 Y0 = 2000000                                      # donde empieza el contenido (debajo del titular)
@@ -135,6 +140,9 @@ def _clonar(prs, base, titulo: str, mensaje: str = ""):
     for sh in s.shapes:
         if sh.name == "TextBox 8":
             sh.left, sh.width = Emu(571500), Emu(ANCHO - 2 * 571500)
+            sh.top, sh.height = Emu(480000), Emu(900000)
+            sh.text_frame.auto_size = MSO_AUTO_SIZE.NONE
+            sh.text_frame.vertical_anchor = MSO_ANCHOR.MIDDLE
             r = sh.text_frame.paragraphs[0].runs[0]
             r.text = titulo.upper()
             r.font.size = Pt(48 if len(titulo) <= 32 else (40 if len(titulo) <= 42 else 32))
@@ -266,6 +274,10 @@ def _tabla(s, x, y, w, encabezados, filas, anchos, alto_fila=235000, tam=11, gru
         _fuente(p.add_run(), F_TXT, tm, negrita, color)
         p.runs[0].text = " " if txt is None or txt == "" else str(txt)
 
+    def es_cifra(t):
+        return bool(re.fullmatch(r"[\s\-+−–$()0-9.,%]*(M|x|pp| días)?", str(t))) if t not in (None, "") else True
+    izq = {0} | {j for j in range(1, len(encabezados))
+                 if sum(1 for f in filas if not es_cifra(f["celdas"][j])) * 2 > max(1, sum(1 for f in filas if f["celdas"][j] not in (None, "")))}
     fila0 = 0
     if grupos:
         j = 0
@@ -276,7 +288,7 @@ def _tabla(s, x, y, w, encabezados, filas, anchos, alto_fila=235000, tam=11, gru
             j += n
         fila0 = 1
     for j, e in enumerate(encabezados):
-        celda(tbl.cell(fila0, j), e, NAVY, BLANCO, True, PP_ALIGN.LEFT if j == 0 else PP_ALIGN.CENTER)
+        celda(tbl.cell(fila0, j), e, NAVY, BLANCO, True, PP_ALIGN.LEFT if j in izq else PP_ALIGN.RIGHT)
     for i, f in enumerate(filas, start=n_enc):
         tipo = f.get("tipo", "")
         fondo = NAVY if tipo == "total" else ("DCE6F2" if tipo == "sub" else BLANCO)
@@ -286,7 +298,7 @@ def _tabla(s, x, y, w, encabezados, filas, anchos, alto_fila=235000, tam=11, gru
             else:
                 color = ROJO if j in f.get("rojo", ()) else (VERDE if j in f.get("verde", ()) else NEGRO)
             celda(tbl.cell(i, j), v, fondo, color, tipo in ("total", "seccion", "sub"),
-                  PP_ALIGN.LEFT if j == 0 else PP_ALIGN.RIGHT)
+                  PP_ALIGN.LEFT if j in izq else PP_ALIGN.RIGHT)
     for r in tbl.rows:
         r.height = Emu(alto_fila)
     return gf
@@ -310,8 +322,17 @@ def _titulo_grafico(ch, titulo, tam):
         _fuente(ch.chart_title.text_frame.paragraphs[0].runs[0], F_TXT, tam + 2, True, AZUL_TXT)
 
 
+def _puntos_con_color(ser):
+    """PowerPoint pinta SIN relleno (barra vacía/blanca) los puntos con color propio cuyo valor es negativo si el punto no trae
+    `invertIfNegative=0`: python-pptx solo lo escribe a nivel de serie. Se lo agrega a cada punto."""
+    for dpt in ser._element.findall(qn("c:dPt")):
+        if dpt.find(qn("c:invertIfNegative")) is None:
+            inv = dpt.makeelement(qn("c:invertIfNegative"), {"val": "0"})
+            dpt.find(qn("c:idx")).addnext(inv)
+
+
 def _grafico(s, x, y, w, h, categorias, series, titulo=None, resaltar_ultimo=True, formato="#,##0", tam=12,
-             colores=(AZUL, NARANJA, NAVY), desde_cero=False):
+             colores=PALETA, desde_cero=False):
     """Columnas agrupadas. series: {nombre: [valores]}. Con una sola serie, la última barra va en naranja."""
     cd = CategoryChartData()
     cd.categories = list(categorias)
@@ -342,6 +363,7 @@ def _grafico(s, x, y, w, h, categorias, series, titulo=None, resaltar_ultimo=Tru
             pt = ser.points[len(categorias) - 1]
             pt.format.fill.solid()
             pt.format.fill.fore_color.rgb = RGBColor.from_string(NARANJA)
+        _puntos_con_color(ser)
     _estilo_ejes(ch, formato, tam)
     if desde_cero:                                      # diferencias pequeñas no deben verse como enormes
         ch.value_axis.minimum_scale = 0
@@ -371,10 +393,13 @@ def _barras_var(s, x, y, w, h, pares, titulo=None, tam=12, formato='+#,##0.0;-#,
     dl.font.size, dl.font.name = Pt(tam - 1), F_TXT
     ser = pl.series[0]
     ser.invert_if_negative = False
+    ser.format.fill.solid()                              # relleno de la serie: nunca una barra sin color aunque falle el del punto
+    ser.format.fill.fore_color.rgb = RGBColor.from_string(VERDE_BAR)
     for i, (_, v) in enumerate(pares):
         pt = ser.points[i]
         pt.format.fill.solid()
         pt.format.fill.fore_color.rgb = RGBColor.from_string(VERDE_BAR if (v >= 0) == bueno_si_sube else ROJO_BAR)
+    _puntos_con_color(ser)
     _estilo_ejes(ch, '#,##0', tam)
     vals = [float(v) / 1e6 for _, v in pares]
     lo, hi = min(0.0, min(vals)), max(0.0, max(vals))
@@ -555,7 +580,7 @@ def _diap_presupuesto(prs, base, leer, empresa, anio, mes, R):
     _barras_var(s2, 9250000, Y0 + 1400000, 8550000, 5300000,
                 [(f"{sr}", v) for (c, sr), v in top.items()],
                 titulo="Sub-rubros que más mueven el resultado del mes")
-    _nota(s2, 600000, Y0 + 6750000, "Verde: mejora el resultado frente al presupuesto (más ingreso o menos gasto). "
+    _nota(s2, 500000, Y0 + 6750000, "Verde: mejora el resultado frente al presupuesto (más ingreso o menos gasto). "
                                     "Rojo: lo empeora.", w=12000000)
 
     # 3) ingresos por concepto
@@ -587,7 +612,7 @@ def _diap_presupuesto(prs, base, leer, empresa, anio, mes, R):
             txt += " Por encima del presupuesto: " + _lista(list(sube.items())) + "."
         if len(baja):
             txt += " Por debajo: " + _lista(list(baja.items())) + "."
-        _texto(s3, 1300000, Y0 + 4900000, 13300000, 1900000, [txt], tam=17, titulo="COMENTARIOS MES")
+        _texto(s3, 1200000, Y0 + 4900000, ANCHO - 2400000, 1900000, [txt], tam=17, titulo="COMENTARIOS MES")
     return None
 
 
@@ -691,7 +716,7 @@ def _diap_nomina(prs, base, leer, empresa, anio, mes, R):
         txt += (f" Frente a {MESES_L[mes - 2]} ({_M(A)}) la nómina {'aumentó' if Ej > A else 'disminuyó'} "
                 f"{_pct(abs(_div(Ej, A) - 1))}" + (", principalmente por " + _lista(list(dm.items())) if len(dm) else "")
                 + ".")
-    _texto(s, 900000, Y0 + 5650000, 13500000, 1700000, [txt], tam=16)
+    _texto(s, 1200000, Y0 + 5650000, ANCHO - 2400000, 1700000, [txt], tam=16)
 
     # 2) sueldos y salarios por área y cargo (dónde bajó o subió)
     conc = "Sueldos y salarios"
@@ -778,7 +803,7 @@ def _diap_nomina(prs, base, leer, empresa, anio, mes, R):
         pico = he.reindex(meses).fillna(0)
         if hay_he and pico.idxmax() != mes:
             txt += f"; el mes más alto del año es {MESES_L[int(pico.idxmax()) - 1]} ({_M(pico.max())})"
-        _texto(s3, 1300000, Y0 + 5700000, 13300000, 1400000, [txt + "."], tam=17)
+        _texto(s3, 1200000, Y0 + 5700000, ANCHO - 2400000, 1400000, [txt + "."], tam=17)
     return None
 
 
@@ -877,7 +902,7 @@ def _diap_flujo(prs, base, leer, empresa, anio, mes, R):
         if len(menos):
             txt += ("; " if len(mas) else ", ") + "la reducen: " + _lista(list(menos.items()))
         txt += "."
-    _texto(s2, 900000, Y0 + 4600000, 12300000, 2300000, [txt], tam=17)
+    _texto(s2, 500000, Y0 + 4600000, 12650000, 2300000, [txt], tam=17)
 
     # 3) en qué se fue la caja: egresos por concepto y mayores pagos del mes
     egr = sorted([(r["concepto"], -ancho.at[o, mes]) for o, r in lin_top.iterrows()
@@ -908,7 +933,7 @@ def _diap_flujo(prs, base, leer, empresa, anio, mes, R):
                    alto_fila=330000, tam=11, grupos=[(f"MAYORES PAGOS DE {MESES[mes - 1]}", 4)])
         txt = (f"Los egresos de {ml} suman {_M(tot_e)}: " + _lista([(n, v) for n, v in egr], 4).replace("+", "")
                + ".")
-        _texto(s3, 900000, Y0 + 5450000, 13000000, 1500000, [txt], tam=17)
+        _texto(s3, 1200000, Y0 + 5450000, ANCHO - 2400000, 1500000, [txt], tam=17)
     return None
 
 
@@ -966,7 +991,7 @@ def _diap_combustible(prs, base, leer, empresa, anio, mes, R):
                  {p_: [pm_p.at[m_, p_] / 1e6 if m_ in pm_p.index and not pd.isna(pm_p.at[m_, p_]) else 0.0
                        for m_ in meses] for p_ in provs},
                  titulo="Valor por proveedor cada mes (millones)", formato="#,##0.0", resaltar_ultimo=False, tam=10,
-                 colores=(AZUL, NARANJA, NAVY, GRIS_OSC, VERDE_BAR))
+                 colores=PALETA)
     else:
         _grafico(s, 9250000, y_g, 8550000, h_g, cats, {"Galones": [pm.at[m_, "galones"] for m_ in meses]},
                  titulo="Galones consumidos", tam=10)
@@ -996,7 +1021,7 @@ def _diap_combustible(prs, base, leer, empresa, anio, mes, R):
         if mes > 1 and len(dpv):
             k = dpv.abs().idxmax()
             txt += f" El mayor cambio frente a {MESES_L[mes - 2]} es {_corto(k, 26)} ({_M(dpv[k], True)})."
-    _texto(s, 1300000, Y0 + 5600000, 13300000, 1500000, [txt], tam=16)
+    _texto(s, 1200000, Y0 + 5600000, ANCHO - 2400000, 1500000, [txt], tam=16)
 
     # 2) por vehículo
     pl = b[b["mes"] == mes].groupby("placa")[["valor", "galones"]].sum().sort_values("valor", ascending=False)
@@ -1027,7 +1052,7 @@ def _diap_combustible(prs, base, leer, empresa, anio, mes, R):
             if len(sube):
                 txt += " Más aumentaron frente a " + MESES_L[mes - 2] + ": " + \
                     ", ".join(f"{p} ({_M(v, True)})" for p, v in sube.items()) + "."
-        _texto(s2, 900000, Y0 + 6000000, 13000000, 1100000, [txt], tam=16)
+        _texto(s2, 1200000, Y0 + 6000000, ANCHO - 2400000, 1100000, [txt], tam=16)
     return None
 
 
@@ -1169,7 +1194,7 @@ def _diap_balance(prs, base, leer, empresa, anio, mes, R):
     series[str(anio)] = serie_a
     _grafico(s2, 500000, Y0 + 3150000, 11500000, 3900000, [MESES[m_ - 1] for m_ in m_act], series,
              titulo="Margen EBITDA de cada mes", formato="0.0%", resaltar_ultimo=False, tam=11,
-             colores=(GRIS_OSC, AZUL) if len(series) > 1 else (AZUL,))
+             colores=(AZUL, NARANJA) if len(series) > 1 else (AZUL,))
     par = [("Liquidez.", f"Capital de trabajo {_M(f['ktnc'])} y razón corriente {_x(f['razon_corriente'])}"
                          + (f" ({_x(fb['razon_corriente'])} en {ref[0]})" if fb is not None else "") + "."),
            ("Rentabilidad.", f"Margen EBITDA acumulado {_pct(f['m_ebitda'])}, ROA {_pct(f['roa'])} y ROE "
@@ -1270,7 +1295,7 @@ def _diap_pyg(prs, base, leer, empresa, anio, mes, R):
             out[str(anio)] = [r.at[(anio, m_), c] / 1e6 for m_ in m_act]
             return out
         cats = [MESES[m_ - 1] for m_ in m_act]
-        col = (GRIS_OSC, AZUL) if comp else (AZUL,)
+        col = (AZUL, NARANJA) if comp else (AZUL,)
         s2 = _clonar(prs, base, "Evolución de resultados",
                      f"{m}: ingresos {_M(f['ing_m'])} y EBITDA {_M(f['ebitda_m'])}"
                      + (f" frente a {_M(fb['ing_m'])} y {_M(fb['ebitda_m'])} en {m} {anio - 1}" if fb is not None
@@ -1288,7 +1313,7 @@ def _diap_pyg(prs, base, leer, empresa, anio, mes, R):
         if comp:
             sube = sum(r.at[(anio, m_), "ing_m"] > r.at[(anio - 1, m_), "ing_m"] for m_ in m_act)
             txt += f" y superan a {anio - 1} en {sube} de {len(m_act)} meses"
-        _texto(s2, 1300000, Y0 + 4950000, 13300000, 1700000, [txt + "."], tam=17)
+        _texto(s2, 1200000, Y0 + 4950000, ANCHO - 2400000, 1700000, [txt + "."], tam=17)
     return None
 
 
@@ -1309,7 +1334,14 @@ def _diap_resumen(prs, base, empresa, anio, mes, R):
     filas_t = (len(tiles) + por_fila - 1) // por_fila
     y = Y0 + filas_t * 1600000 + 150000
     if R["dest"]:
-        _texto(s, 700000, y, 13900000, 8900000 - y, R["dest"], tam=16, titulo="LO MÁS IMPORTANTE DEL MES",
+        x_t, w_t, h_t = 800000, ANCHO - 1600000, 8700000 - y              # sin pisar el logo ni la franja inferior
+        chars = [len(a) + len(b) + 4 for a, b in (d if isinstance(d, tuple) else ("", d) for d in R["dest"])]
+
+        def alto_pt(tam):                                                  # estimación: ~0,5·tam pt por carácter, interlineado 1,2
+            por_linea = (w_t / 12700) / (0.5 * tam)
+            return sum(math.ceil(c / por_linea) * 1.2 * tam + 0.4 * tam for c in chars) + 1.6 * tam
+        tam_t = next((t for t in (16, 15, 14, 13, 12, 11) if alto_pt(t) <= h_t / 12700), 11)
+        _texto(s, x_t, y, w_t, h_t, R["dest"], tam=tam_t, titulo="LO MÁS IMPORTANTE DEL MES",
                alinear=PP_ALIGN.LEFT, viñeta=True)
     return None
 
@@ -1326,6 +1358,13 @@ def _cmp_txt(v, ref, nombre: str = "el presupuesto") -> str:
 def _diap_portada(prs, base, empresa, anio, mes):
     s = _clonar(prs, base, "Resultados área admin y finanzas",
                 f"{EMPRESAS.get(empresa, empresa)} · {MESES_L[mes - 1].capitalize()} {anio}")
+    for sh in s.shapes:                                  # título y subtítulo en el centro de la hoja (la portada no tiene más contenido)
+        if sh.name == "TextBox 8":
+            sh.top, sh.height = Emu(3500000), Emu(1500000)
+            sh.text_frame.paragraphs[0].runs[0].font.size = Pt(60)
+    sub = s.shapes[-1]
+    sub.top, sub.height = Emu(5200000), Emu(600000)
+    sub.text_frame.paragraphs[0].runs[0].font.size = Pt(26)
     return s
 
 
@@ -1393,7 +1432,7 @@ def _diap_corte(prs, base, leer, empresa, anio, mes, R):
     if len(ant):
         txt += f"; frente a {MESES_L[mes - 2]} el área cambió {_pct(_div(m2_e, ant.iloc[0]['m2_ej']) - 1, signo=True)}"
     txt += (f". Acumulado a {ml}: {_num(ac_m2e)} m² y {_M(ac_ve)} ({_cmp_txt(ac_ve, ac_vp)}).")
-    _texto(s, 1300000, y + 1000000, 13500000, 900000, [txt], tam=15)
+    _texto(s, 1200000, y + 1000000, ANCHO - 2400000, 900000, [txt], tam=15)
     return None
 
 
@@ -1419,7 +1458,7 @@ def _diap_operativo(prs, base, leer, empresa, anio, mes, R):
         t = series[h].copy()
         t.loc[t["ejecutado"].fillna(0) <= 0, "ejecutado"] = float("nan")     # sin ejecución cargada: no es cero
         cats = [MESES[int(m_) - 1] for m_ in t["mes"]]
-        _grafico(s, 450000 + i * (w + 100000), Y0 - 50000, w, 3700000, cats,
+        _grafico(s, 450000 + i * (w + 100000), Y0, w, 3600000, cats,
                  {"Presupuesto": (t["presupuesto"] / 1e6).tolist(), "Ejecución": (t["ejecutado"] / 1e6).tolist()},
                  titulo=f"{nombres[h]} · millones de cops ({esc})", formato="#,##0.0", resaltar_ultimo=False, tam=11,
                  colores=(AZUL, NARANJA), desde_cero=True)
@@ -1448,9 +1487,9 @@ def _diap_operativo(prs, base, leer, empresa, anio, mes, R):
     p.alignment = PP_ALIGN.CENTER
     _fuente(p.add_run(), F_TXT, 19, True, AZUL_TXT)
     p.runs[0].text = f"{ml.capitalize()}: " + " · ".join(msgs)
-    y = Y0 + 3550000
+    y = Y0 + 3800000
     _fila_tarjetas(s, y, tarj, x0=1500000, x1=ANCHO - 1500000, alto=1000000, tam=18)
-    _texto(s, 1300000, y + 1150000, 13500000, 2100000, textos, tam=15)
+    _texto(s, 1200000, y + 1150000, ANCHO - 2400000, 1800000, textos, tam=15)
     return None
 
 
@@ -1518,8 +1557,8 @@ def _diap_flota(prs, base, leer, empresa, anio, mes, R):
             + ".")
     R["dest"].append(("Flota.", f"{_M(c1)} en {ml}" + (f" ({_pct(_div(c1, c0) - 1, signo=True)} vs {MESES_L[mes - 2]})"
                                                        if not pd.isna(c0) else "") + f"; acumulado {_M(total)}."))
-    _texto(s, 1300000, Y0 + 5600000, 13500000, 1600000, [txt], tam=16)
-    _nota(s, 1300000, Y0 + 7250000, "Fuente: SAP, sub-rubro Flota y Equipo de transporte (presupuesto " + version + ").",
+    _texto(s, 1200000, Y0 + 5600000, ANCHO - 2400000, 1600000, [txt], tam=16)
+    _nota(s, 1200000, Y0 + 7250000, "Fuente: SAP, sub-rubro Flota y Equipo de transporte (presupuesto " + version + ").",
           w=12000000)
     return None
 
@@ -1568,10 +1607,11 @@ def _apilado(s, x, y, w, h, categorias, series, titulo=None, tam=11):
     ch.legend.font.size = Pt(tam - 1)
     pl = ch.plots[0]
     pl.gap_width = 50
-    paleta = (NAVY, AZUL, "8FAADC", "B4C7E7", NARANJA, GRIS_OSC, VERDE_BAR)
+    paleta = (AZUL, NARANJA, NAVY, "5B9BD5", "F8B878", GRIS_OSC)
     for i, ser in enumerate(pl.series):
         ser.format.fill.solid()
         ser.format.fill.fore_color.rgb = RGBColor.from_string(paleta[i % len(paleta)])
+        ser.invert_if_negative = False
     _estilo_ejes(ch, "#,##0", tam)
     ch.value_axis.minimum_scale = 0
     return gf
@@ -1594,7 +1634,8 @@ def _barras_part(s, x, y, w, h, pares, titulo=None, tam=11):
     pl.data_labels.position = XL_LABEL_POSITION.OUTSIDE_END
     pl.data_labels.font.size = Pt(tam - 1)
     pl.series[0].format.fill.solid()
-    pl.series[0].format.fill.fore_color.rgb = RGBColor.from_string(NARANJA)
+    pl.series[0].format.fill.fore_color.rgb = RGBColor.from_string(AZUL)
+    pl.series[0].invert_if_negative = False
     _estilo_ejes(ch, "0%", tam)
     ch.value_axis.minimum_scale = 0
     ch.value_axis.maximum_scale = max(0.1, max(v for _, v in pares) * 1.25)
@@ -1658,7 +1699,7 @@ def _diap_facturacion(prs, base, leer, empresa, anio, mes, R):
                                                        f"{_pct(part)}" if not pd.isna(part) else "") + "."
     if pd.isna(t1):
         txt += " La facturación total del mes no está digitada: la participación del mes no se calcula."
-    _texto(s, 1300000, Y0 + 5700000, 13500000, 1400000, [txt], tam=16)
+    _texto(s, 1200000, Y0 + 5700000, ANCHO - 2400000, 1400000, [txt], tam=16)
     R["dest"].append(("Facturación.", f"Componentes {_M(c1)} en {ml}" + (f", {_pct(part1)} de la facturación total"
                                                                        if not pd.isna(part1) else "") + "."))
 
@@ -1690,7 +1731,7 @@ def _diap_facturacion(prs, base, leer, empresa, anio, mes, R):
         k = max(dif, key=lambda c: abs(dif[c]))
         if abs(dif[k]) > 1e5:
             txt2 += f" El mayor cambio frente a {MESES_L[mes - 2]} es {k.lower()} ({_M(dif[k], True)})."
-    _texto(s2, 1300000, Y0 + 3950000 + alto * (len(filas) + 1) + 120000, 13500000, 900000, [txt2], tam=14)
+    _texto(s2, 1200000, Y0 + 3950000 + alto * (len(filas) + 1) + 120000, ANCHO - 2400000, 900000, [txt2], tam=14)
     return None
 
 
@@ -1749,41 +1790,10 @@ def _diap_flota_placas(prs, base, leer, empresa, anio, mes, R):
         txt += " Le siguen " + ", ".join(f"{x['placa']} ({_M(float(x['ejecutado']) - float(x['presupuesto']), True)})"
                                          for x in top[1:3]) + "."
     txt += f" Las 5 placas de mayor gasto concentran el {_pct(_div(top5, tot_e), 0)} de la ejecución en placas."
-    _texto(s, 1300000, Y0 + 5900000, 13500000, 1300000, [txt], tam=15)
+    _texto(s, 1200000, Y0 + 5900000, ANCHO - 2400000, 1300000, [txt], tam=15)
     R["dest"].append(("Placas.", f"{len(sobre)} de {len(con_ej)} placas superan su presupuesto; la mayor diferencia es {p1['placa']} "
                                  f"({_M(float(p1['ejecutado']) - float(p1['presupuesto']), True)})."))
 
-    # 2) las 5 referencias de mayor participación: la MISMA función de la pantalla (`L.referencias_top`) sobre los mismos movimientos
-    # (placas + gastos generales), así que el total y los % coinciden con los indicadores de Flota
-    mv = v["movimientos"]
-    mv = mv[mv["ambito"].isin([L.AMB_PLACAS, L.AMB_GEN])]
-    refs, tot_m, sin_ref = L.referencias_top(mv)
-    if len(refs) and tot_m > 1:
-        suma5 = float(refs["ejecutado"].sum())
-        r1 = refs.iloc[0]
-        s2 = _clonar(prs, base, "Flota por referencia",
-                     f"{ml.capitalize()}: las {len(refs)} referencias de mayor participación suman {_pct(_div(suma5, tot_m), 0)} "
-                     "de lo ejecutado en mantenimiento")
-        _grafico(s2, 450000, Y0, 6500000, 4700000, [str(c) for c in refs["referencia"]],
-                 {"Ejecución": (refs["ejecutado"] / 1e6).tolist()}, titulo="Valor ejecutado por referencia (millones; código de referencia)", formato="#,##0.0",
-                 resaltar_ultimo=False, tam=10, colores=(AZUL,), desde_cero=True)
-        filas2 = [dict(celdas=[str(r.referencia), str(r.articulo), _num(float(r.ejecutado) / 1e6, dec=1),
-                               _pct(float(r.participacion), 1), _num(int(r.movimientos))]) for r in refs.itertuples()]
-        resto = tot_m - suma5
-        filas2.append(dict(celdas=["", "Otras referencias y sin referencia", _num(resto / 1e6, dec=1), _pct(_div(resto, tot_m), 1), ""], tipo="sub"))
-        filas2.append(dict(celdas=["", "Total mantenimiento", _num(tot_m / 1e6, dec=1), _pct(1.0, 1), _num(len(mv))], tipo="total"))
-        alto2 = min(380000, int(4600000 / (len(filas2) + 1)))
-        _tabla(s2, 7100000, Y0, 10750000, ["REFERENCIA", "ARTÍCULO", "EJEC. M$", "% DEL TOTAL", "MOV."], filas2,
-               [1.3, 4.7, 1.0, 1.1, .8], alto_fila=alto2, tam=10)
-        txt2 = (f"En {ml}, la referencia {r1['referencia']} ({r1['articulo']}) fue la de mayor participación: "
-                f"{_M(float(r1['ejecutado']))}, el {_pct(float(r1['participacion']), 1)} del total ejecutado en mantenimiento ({_M(tot_m)}). "
-                f"Las {len(refs)} referencias suman {_M(suma5)} ({_pct(_div(suma5, tot_m), 0)}).")
-        if sin_ref > 1:
-            txt2 += (f" {_M(sin_ref)} ({_pct(_div(sin_ref, tot_m), 0)}) son movimientos sin referencia (SAP sin detalle de SISPO): "
-                     "cuentan en el total, pero no en ninguna referencia.")
-        _texto(s2, 1300000, Y0 + 4950000, 13500000, 1400000, [txt2], tam=15)
-        R["dest"].append(("Referencias.", f"{r1['referencia']} ({r1['articulo']}) es la de mayor participación: "
-                                          f"{_pct(float(r1['participacion']), 1)} de lo ejecutado en mantenimiento."))
     return None
 
 
@@ -1859,7 +1869,7 @@ def _diap_operativo_items(prs, base, leer, empresa, anio, mes, R):
         txt += f"{len(sin_ejec)} ítems presupuestados no tuvieron consumo ({_M(sin_ejec['presupuesto'].sum())} sin ejecutar). "
     if gb is not None:
         txt += (f"Bolsas cerró en {_M(gb['ejecutado'].sum())} ({_cmp_txt(gb['ejecutado'].sum(), gb['presupuesto'].sum())}).")
-    _texto(s, 1300000, Y0 + 5300000, 13500000, 1500000, [txt.strip()], tam=15)
+    _texto(s, 1200000, Y0 + 5300000, ANCHO - 2400000, 1500000, [txt.strip()], tam=15)
     R["dest"].append(("Herramientas por ítem.", txt.split(". ")[0] + "."))
     return None
 
