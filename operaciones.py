@@ -46,11 +46,12 @@ CREATE TABLE IF NOT EXISTS oper_sispo(empresa TEXT, periodo INT, hoja TEXT, id_k
 CREATE TABLE IF NOT EXISTS oper_sispo_periodo(empresa TEXT, periodo INT, archivo TEXT, usuario TEXT, fecha TEXT, n_lineas INT,
     total_otros DOUBLE PRECISION);
 CREATE TABLE IF NOT EXISTS oper_item_map(codigo TEXT, item TEXT, usuario TEXT, fecha TEXT);
+CREATE TABLE IF NOT EXISTS oper_hist_consumo(empresa TEXT, anio INT, mes INT, hoja TEXT, presupuesto DOUBLE PRECISION, ejecutado DOUBLE PRECISION, usuario TEXT, fecha TEXT);
 """
 
 
 def _asegurar_tablas(ctx):
-    if not st.session_state.get("_oper_tablas3"):
+    if not st.session_state.get("_oper_tablas4"):
         ctx.con.crear_tablas(TABLAS)
         ctx.con.commit()
         if "version" not in ctx.con.columnas("oper_ppto"):         # bases creadas antes de las versiones del presupuesto: quedan «sin versión»
@@ -68,7 +69,7 @@ def _asegurar_tablas(ctx):
         for tabla in ("oper_sispo", "oper_ppto", "oper_mapeo"):     # la hoja «Otros» se llama «Bolsas»: lo guardado con el nombre anterior se actualiza
             ctx.con.execute(f"UPDATE {tabla} SET hoja=? WHERE hoja=?", (OS.HOJA_OTROS, "Otros"))
         ctx.con.commit()
-        st.session_state["_oper_tablas3"] = True
+        st.session_state["_oper_tablas4"] = True
 
 
 
@@ -1725,6 +1726,66 @@ def _cargar_datos(ctx, cfg: dict) -> SimpleNamespace:
                            ppto_completo=ppto_completo)
 
 
+HIST_COLUMNAS = ["Compañía", "Año", "Mes", "Hoja", "Presupuesto (millones $)", "Ejecución (millones $)"]
+
+
+def historico_leer(leer, empresa: str, anio: int) -> pd.DataFrame:
+    """Presupuesto y ejecución de meses anteriores al SISPO, digitados (columnas hoja, mes, presupuesto, ejecutado en pesos)."""
+    try:
+        h = leer("SELECT hoja, mes, presupuesto, ejecutado FROM oper_hist_consumo WHERE empresa=? AND anio=?", (empresa, int(anio)))
+    except Exception:
+        return pd.DataFrame(columns=["hoja", "mes", "presupuesto", "ejecutado"])
+    h["mes"] = pd.to_numeric(h["mes"], errors="coerce")
+    return h.dropna(subset=["mes"])
+
+
+def historico_guardar(ctx, empresa: str, anio: int, filas: list, usuario: str = "", fecha: str = ""):
+    """Reemplaza el histórico de la compañía y el año. `filas`: [(hoja, mes, presupuesto, ejecutado)] en pesos."""
+    _asegurar_tablas(ctx)
+    ctx.con.execute("DELETE FROM oper_hist_consumo WHERE empresa=? AND anio=?", (empresa, int(anio)))
+    for hoja, m, pp, ej in filas:
+        ctx.con.execute("INSERT INTO oper_hist_consumo(empresa, anio, mes, hoja, presupuesto, ejecutado, usuario, fecha) VALUES (?,?,?,?,?,?,?,?)",
+                        (empresa, int(anio), int(m), hoja, None if pd.isna(pp) else float(pp), None if pd.isna(ej) else float(ej), usuario, fecha))
+    ctx.con.commit()
+
+
+def historico_desde_excel(contenido: bytes):
+    """Lee el Excel de histórico. Devuelve (tabla con empresa, anio, mes, hoja, presupuesto, ejecutado en pesos, errores)."""
+    try:
+        d = pd.read_excel(BytesIO(contenido), sheet_name=0)
+    except Exception as e:
+        return None, [f"No se pudo leer el archivo: {e}"]
+    d.columns = [str(c).strip() for c in d.columns]
+    faltan = [c for c in HIST_COLUMNAS if c not in d.columns]
+    if faltan:
+        return None, ["Faltan columnas: " + ", ".join(faltan) + ". Use la plantilla."]
+    d = d[HIST_COLUMNAS].dropna(how="all")
+    err = []
+    d["Mes"] = pd.to_numeric(d["Mes"], errors="coerce")
+    d["Año"] = pd.to_numeric(d["Año"], errors="coerce")
+    d["Compañía"] = d["Compañía"].astype(str).str.strip().str.upper()
+    d["Hoja"] = d["Hoja"].astype(str).str.strip().str.capitalize()
+    for c in ("Presupuesto (millones $)", "Ejecución (millones $)"):
+        d[c] = pd.to_numeric(d[c], errors="coerce")
+    for i, r in d.iterrows():
+        n = i + 2
+        if r["Compañía"] not in EMPRESAS:
+            err.append(f"Fila {n}: compañía «{r['Compañía']}» no válida (use {', '.join(EMPRESAS)}).")
+        if r["Hoja"] not in (OS.HOJA_OTROS, OS.HOJA_HERRAMIENTAS):
+            err.append(f"Fila {n}: hoja «{r['Hoja']}» no válida (use {OS.HOJA_OTROS} o {OS.HOJA_HERRAMIENTAS}).")
+        if not (1 <= r["Mes"] <= 12) or pd.isna(r["Año"]):
+            err.append(f"Fila {n}: mes o año no válido.")
+        if pd.isna(r["Ejecución (millones $)"]):
+            err.append(f"Fila {n}: falta la ejecución.")
+    if d.duplicated(["Compañía", "Año", "Mes", "Hoja"]).any():
+        err.append("Hay meses repetidos para la misma compañía, año y hoja.")
+    if err:
+        return None, err
+    out = pd.DataFrame({"empresa": d["Compañía"], "anio": d["Año"].astype(int), "mes": d["Mes"].astype(int), "hoja": d["Hoja"],
+                        "presupuesto": d["Presupuesto (millones $)"] * 1e6, "ejecutado": d["Ejecución (millones $)"] * 1e6})
+    return out.reset_index(drop=True), []
+
+
 def serie_mensual(ctx, empresa: str, anio: int, mes: int, version=None):
     """Para la presentación: presupuesto y ejecución mes a mes de Bolsas y Herramientas, con las mismas cifras de la página.
     Devuelve ({hoja: tabla de _mensual sin la fila de total}, escenario) o (None, motivo) si no hay escenario para ese mes."""
@@ -1740,7 +1801,17 @@ def serie_mensual(ctx, empresa: str, anio: int, mes: int, version=None):
     out = {}
     for hoja in (OS.HOJA_OTROS, OS.HOJA_HERRAMIENTAS):
         t = _mensual(S, hoja)
-        out[hoja] = t[t["mes"] > 0].reset_index(drop=True)
+        t = t[t["mes"] > 0].reset_index(drop=True)
+        t["historico"] = False
+        out[hoja] = t
+    hist = historico_leer(ctx.leer, empresa, anio)           # meses sin SISPO: presupuesto y ejecución digitados
+    for hoja, t in out.items():
+        for _, r in hist[hist["hoja"] == hoja].iterrows():
+            i = t.index[(t["mes"] == int(r["mes"])) & (t["mes"] <= int(mes)) & ~(t["ejecutado"].fillna(0) > 0)]   # donde hay SISPO manda el SISPO
+            if len(i):
+                t.loc[i, "presupuesto"] = float(r["ejecutado"] if pd.isna(r["presupuesto"]) else r["presupuesto"])   # sin presupuesto digitado: igual a la ejecución
+                t.loc[i, "ejecutado"] = r["ejecutado"]
+                t.loc[i, "historico"] = True
     return out, esc
 
 

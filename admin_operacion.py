@@ -128,6 +128,7 @@ def _cargar_mantenimiento_operaciones(ctx):
                 for tab, e in zip(st.tabs([f"{e} · {EMPRESAS[e]}" for e in EMPRESAS]), EMPRESAS):
                     with tab:
                         operaciones.admin_presupuesto(ctx, e)
+            _historico_consumo(ctx)
     with s4:
         if s4.open:
             st.caption("Validaciones, estado de cargas y descargas de control de Mantenimiento (se calcula al abrir esta pestaña).")
@@ -136,6 +137,50 @@ def _cargar_mantenimiento_operaciones(ctx):
         if s5.open:
             st.caption("Equivalencia referencia → ítem del presupuesto y asignación de sub-rubros a hojas, con el resumen técnico de Operaciones.")
             operaciones.admin_revision_tecnica(ctx)
+
+
+def _plantilla_historico() -> bytes:
+    """Excel de ejemplo con las columnas que exige la carga (una fila de muestra por hoja)."""
+    f = pd.DataFrame([("ALDC", 2026, 1, h, None, None) for h in (operaciones.OS.HOJA_OTROS, operaciones.OS.HOJA_HERRAMIENTAS)],
+                     columns=operaciones.HIST_COLUMNAS)
+    b = io.BytesIO()
+    f.to_excel(b, index=False)
+    return b.getvalue()
+
+
+def _historico_consumo(ctx):
+    """Presupuesto y ejecución de Bolsas y Herramientas de los meses anteriores al SISPO, cargados desde Excel. En el slide de Consumo operativo
+    esos meses salen con estas cifras y el presupuesto del escenario (UPA) aparece desde el primer mes sin histórico."""
+    operaciones._asegurar_tablas(ctx)
+    with st.container(key="card_adm_op_hist"):
+        titulo_tarjeta("Operaciones · consumo histórico de Bolsas y Herramientas",
+                       "Meses sin SISPO. Si el presupuesto va vacío, se toma igual a la ejecución. Se usa solo donde el SISPO no trae ejecución; si luego se carga el SISPO de ese mes, manda el SISPO.")
+        st.download_button("Descargar plantilla", _plantilla_historico(), "plantilla_historico_consumo.xlsx", key="hist_plantilla",
+                           icon=":material/download:")
+        f = st.file_uploader("Excel del histórico (.xlsx)", type=["xlsx"], key="hist_up")
+        if f:
+            d, err = operaciones.historico_desde_excel(f.getvalue())
+            if err:
+                for m in err:
+                    st.error(m, icon=":material/error:")
+            else:
+                vista = d.assign(presupuesto=d["presupuesto"] / 1e6, ejecutado=d["ejecutado"] / 1e6)
+                st.dataframe(vista, hide_index=True, width="stretch", column_config={
+                    "empresa": "Compañía", "anio": st.column_config.NumberColumn("Año", format="%d"), "mes": "Mes", "hoja": "Hoja",
+                    "presupuesto": st.column_config.NumberColumn("Presupuesto (M$)", format="%.3f"),
+                    "ejecutado": st.column_config.NumberColumn("Ejecución (M$)", format="%.3f")})
+                grupos = d[["empresa", "anio"]].drop_duplicates().itertuples(index=False)
+                st.caption("Al guardar se reemplaza lo que haya de: " + ", ".join(f"{e} {a}" for e, a in grupos) + ".")
+                if st.button("Guardar histórico", key="hist_guardar", type="primary"):
+                    for (e, a), g in d.groupby(["empresa", "anio"]):
+                        operaciones.historico_guardar(ctx, e, int(a), list(g[["hoja", "mes", "presupuesto", "ejecutado"]].itertuples(index=False, name=None)),
+                                                      getattr(ctx, "usuario", "") or "", str(ahora()))
+                    st.success("Histórico guardado.", icon=":material/check_circle:")
+        for e in EMPRESAS:
+            g = ctx.leer("SELECT anio, mes, hoja, presupuesto, ejecutado FROM oper_hist_consumo WHERE empresa=? ORDER BY anio, hoja, mes", (e,))
+            if len(g):
+                with st.expander(f"Guardado de {e} ({len(g)} filas)"):
+                    st.dataframe(g.assign(presupuesto=g["presupuesto"] / 1e6, ejecutado=g["ejecutado"] / 1e6), hide_index=True, width="stretch")
 
 
 def _ejecuciones(ctx):

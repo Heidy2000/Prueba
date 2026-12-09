@@ -1458,10 +1458,18 @@ def _diap_operativo(prs, base, leer, empresa, anio, mes, R):
         t = series[h].copy()
         t.loc[t["ejecutado"].fillna(0) <= 0, "ejecutado"] = float("nan")     # sin ejecución cargada: no es cero
         cats = [MESES[int(m_) - 1] for m_ in t["mes"]]
-        _grafico(s, 450000 + i * (w + 100000), Y0, w, 3600000, cats,
-                 {"Presupuesto": (t["presupuesto"] / 1e6).tolist(), "Ejecución": (t["ejecutado"] / 1e6).tolist()},
+        hist = t["historico"].fillna(False).astype(bool) if "historico" in t else pd.Series(False, index=t.index)
+        if hist.any():          # meses sin SISPO: el presupuesto es la ejecución digitada; desde el primer mes con SISPO, el del escenario (UPA)
+            ser = {"Presupuesto": (t["presupuesto"].where(hist) / 1e6).tolist(),
+                   "UPA": (t["presupuesto"].where(~hist) / 1e6).tolist(),
+                   "Ejecución": (t["ejecutado"] / 1e6).tolist()}
+            cols = (AZUL, PALETA[3], NARANJA)            # UPA también es presupuesto: azul claro de la misma paleta
+        else:
+            ser = {"Presupuesto": (t["presupuesto"] / 1e6).tolist(), "Ejecución": (t["ejecutado"] / 1e6).tolist()}
+            cols = (AZUL, NARANJA)
+        _grafico(s, 450000 + i * (w + 100000), Y0, w, 3600000, cats, ser,
                  titulo=f"{nombres[h]} · millones de cops ({esc})", formato="#,##0.0", resaltar_ultimo=False, tam=11,
-                 colores=(AZUL, NARANJA), desde_cero=True)
+                 colores=cols, desde_cero=True)
         fila = t[t["mes"] == mes].iloc[0]
         hasta = t[(t["mes"] <= mes) & t["ejecutado"].notna()]       # presupuesto y ejecución cubren los mismos meses
         ac_e, ac_p = hasta["ejecutado"].sum(), hasta["presupuesto"].sum()

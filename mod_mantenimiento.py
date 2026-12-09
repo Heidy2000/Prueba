@@ -1542,6 +1542,25 @@ def _S_sispo(ctx, anio: int):
                            registro_placas=oficial[["placa", "numero_interno"]], sap_salidas=_pool_salidas(datos_e, asig))
 
 
+def _tabla_cc_fuera(f: pd.DataFrame, clave: str):
+    with st.expander("Centros de costo que no cuadran", icon=":material/table_rows:"):
+        st.dataframe(f.sort_values("diferencia", key=lambda x: -x.abs()), hide_index=True, width="stretch", key=clave, column_config={
+            "cc": "Centro de costos", "n_sispo": st.column_config.NumberColumn("Salidas SISPO", format="%d"),
+            "sap": st.column_config.NumberColumn("SAP (genérico)", format="accounting"),
+            "sispo": st.column_config.NumberColumn("SISPO", format="accounting"),
+            "diferencia": st.column_config.NumberColumn("Diferencia", format="accounting")})
+
+
+def _cc_fuera(v: dict) -> pd.DataFrame:
+    """Centros de costo de una cuenta que NO cuadran con SAP (no se aplican; su genérico queda como está), con valores en pesos."""
+    cc = v.get("cc")
+    if cc is None or cc.empty:
+        return pd.DataFrame(columns=["cc", "n_sispo", "sap", "sispo", "diferencia"])
+    f = cc[~cc["cuadra"]]
+    return pd.DataFrame({"cc": f["cc"].replace("", "(sin centro)"), "n_sispo": f["n_sispo"], "sap": f["sap_c"] / 100,
+                         "sispo": -f["sispo_c"] / 100, "diferencia": f["diferencia_c"] / 100})
+
+
 def aplicar_sispo_guardado(ctx, empresa: str, periodo: int) -> dict:
     """Al guardar el SISPO en Administración: lo aplica de una vez en Mantenimiento y Operaciones, sin pasar por las pantallas. Hace lo mismo que
     el botón «Aplicar reclasificación» (mismas conciliaciones y validaciones): una cuenta que no cuadra con SAP no se toca y se informa; las
@@ -1586,8 +1605,15 @@ def aplicar_sispo_guardado(ctx, empresa: str, periodo: int) -> dict:
         for cta, v in ev["por"].items():
             if v["estado"] in ("No cuadra", "No cuadra por sub-rubro", "Sin genérico en SAP"):
                 c = v["conc"]
-                res["avisos"].append(f"{cta}: {v['estado'].lower()} (SAP {_pesos2(c['sap_c'] / 100)} contra SISPO {_pesos2(-c['sispo_c'] / 100)}); "
-                                     "no se aplicó y el genérico de SAP queda como está.")
+                nf = len(_cc_fuera(v))
+                res["avisos"].append(f"{cta}: {v['estado'].lower()} (SAP {_pesos2(c['sap_c'] / 100)} contra SISPO {_pesos2(-c['sispo_c'] / 100)}"
+                                     + (f"; ninguno de los {nf} centros de costo cuadra" if v["estado"] == "No cuadra" and nf else "")
+                                     + "); no se aplicó y el genérico de SAP queda como está.")
+            elif v["estado"] == "Cuadra" and len(_cc_fuera(v)):
+                f = _cc_fuera(v)
+                res["avisos"].append(f"{cta}: se aplicó por centro de costos; {len(f)} centros no cuadran con SAP ({int(f['n_sispo'].sum())} salidas SISPO, "
+                                     f"{_pesos2(f['sispo'].sum())}) y su genérico de SAP queda como está: " + ", ".join(f["cc"].astype(str).head(8))
+                                     + (" …" if len(f) > 8 else "") + ".")
             elif v.get("activos_excluidos"):
                 ae = v["activos_excluidos"]
                 res["avisos"].append(f"{cta}: solo cuadró sin el grupo [6] - ACTIVOS FIJOS; se excluyeron {ae['n']} salidas.")
@@ -1653,7 +1679,8 @@ def _sispo_resultado(S, a: dict, archivo: str, maestro: pd.DataFrame, up=None):
         ("Total de registros SISPO", f"{info['total']:,}".replace(",", ".")),
         (f"Registros de las {len(L.SISPO_CUENTAS)} cuentas", f"{info['en_cuenta']:,}".replace(",", ".")),
         ("Registros de otras cuentas (no se tocan)", (", ".join(f"{k}: {v}" for k, v in info["otras_cuentas"].items()) or "ninguno")),
-        ("Registros con Costo Total Con IVA negativo", f"{info['negativos']:,}".replace(",", ".")),
+        ("Salidas (Costo Total Con IVA negativo)", f"{info['negativos']:,}".replace(",", ".")),
+        ("Devoluciones y reversiones (entradas, se descuentan)", f"{info['devoluciones']:,} ({_pesos2(info['devoluciones_centavos'] / 100)})".replace(",", ".")),
         ("Referencias distintas (en las salidas filtradas)", f"{lin.loc[lin['codigo'] != '', 'codigo'].nunique():,}".replace(",", ".")),
         ("Referencias encontradas en la base maestra", f"{lin.loc[lin['concepto'] != L.PENDIENTE, 'codigo'].nunique():,}".replace(",", ".")),
         ("Referencias pendientes de clasificación", f"{lin.loc[(lin['concepto'] == L.PENDIENTE) & (lin['codigo'] != ''), 'codigo'].nunique():,} "
@@ -1664,10 +1691,20 @@ def _sispo_resultado(S, a: dict, archivo: str, maestro: pd.DataFrame, up=None):
 
     # ---- qué pasa con cada cuenta que no se puede aplicar
     for cta, v in por.items():
-        if v["estado"] == "No cuadra":
+        if v["estado"] == "Cuadra" and len(_cc_fuera(v)):
+            f = _cc_fuera(v)
+            st.warning(f"{cta}: se aplica por centro de costos. {len(f)} centros no cuadran con SAP ({int(f['n_sispo'].sum())} salidas, "
+                       f"{_pesos2(f['sispo'].sum())} en SISPO): esas salidas no se aplican y el genérico de SAP de esos centros queda como está.",
+                       icon=":material/warning:")
+            _tabla_cc_fuera(f, f"mt_cc_{cta}")
+        elif v["estado"] == "No cuadra":
             c = v["conc"]
-            st.error(f"{cta}: el total no cuadra. SAP {_pesos2(c['sap_c'] / 100)} contra SISPO {_pesos2(-c['sispo_c'] / 100)}; diferencia "
-                     f"{_pesos2(c['diferencia_c'] / 100)}. No se aplica hasta resolverlo; el genérico de SAP queda como está.", icon=":material/error:")
+            f = _cc_fuera(v)
+            st.error(f"{cta}: ningún centro de costos cuadra con SAP (en total, SAP {_pesos2(c['sap_c'] / 100)} contra SISPO "
+                     f"{_pesos2(-c['sispo_c'] / 100)}; diferencia {_pesos2(c['diferencia_c'] / 100)}). No se aplica hasta resolverlo; el genérico de "
+                     "SAP queda como está.", icon=":material/error:")
+            if len(f):
+                _tabla_cc_fuera(f, f"mt_cc_{cta}")
         elif v["estado"] == "No cuadra por sub-rubro":
             st.error(f"{cta}: el total cuadra, pero SAP tiene el genérico en más de un sub-rubro del presupuesto y el reparto por centro de coste "
                      "no deja cada uno igual; aplicarlo cambiaría el presupuesto ejecutado de esos sub-rubros. No se aplica.", icon=":material/error:")
@@ -2429,14 +2466,15 @@ def _diagnostico(ppto: pd.DataFrame, ejec: pd.DataFrame):
 
 def _soporte(S, empresa: str, mes: int, detalle_meses: bool = False) -> bytes:
     """Excel «Archivo de ejecución de mantenimiento» de UNA compañía, con «Resumen» (presupuesto de todos los meses y ejecución
-    mes a mes hasta el mes elegido, por sub-rubro) y una hoja de movimientos por sub-rubro (los que componen esa ejecución). Lo puede
+    mes a mes hasta el mes elegido, por sub-rubro; acumulado aunque se consulte un solo mes) y una hoja de movimientos por sub-rubro (los del mes consultado). Lo puede
     descargar cualquier usuario (quien no ve todo recibe solo lo de su gerencia). Respeta los movimientos eliminados; no depende
     del filtro de placa (es el soporte del rubro completo)."""
     ctx, cfg = S.ctx, S.cfg                                  # lo puede descargar cualquier usuario; _rubro respeta su gerencia
     ppto, ejec = _rubro(S, empresa, detalle_flota=True)
     ejec = ejec.copy()
+    ejec_resumen = ejec[["sub_rubro", "mes", "valor"]].assign(mes=pd.to_numeric(ejec["mes"], errors="coerce")) if len(ejec) else None       # «Resumen»: acumulado desde el inicio del escenario
     if len(ejec):
-        ejec = ejec[pd.to_numeric(ejec["mes"], errors="coerce") >= L.desde_mes(cfg)]      # un solo mes: nada de meses anteriores
+        ejec = ejec[pd.to_numeric(ejec["mes"], errors="coerce") >= L.desde_mes(cfg)]      # hojas de movimientos: solo el mes consultado
     if len(ejec):
         crudo = ctx.leer("SELECT id, raw FROM ejecucion WHERE anio=? AND empresa=?", (int(cfg["anio"]), empresa))
         ejec = ejec.merge(crudo, on="id", how="left") if "id" in ejec else ejec.assign(raw="")
@@ -2445,7 +2483,8 @@ def _soporte(S, empresa: str, mes: int, detalle_meses: bool = False) -> bytes:
         ejec = ejec.assign(raw="")
         num_cuenta = {}
     return L.exportar_soporte(ppto, ejec, dict(cfg, escenario=S.escenario), mes, P.rotulo(S.escenario),
-                              detalle_meses=detalle_meses, num_cuenta=num_cuenta, sin_hoja=L.SUBRUBROS_SIN_HOJA_SOPORTE)
+                              detalle_meses=detalle_meses, num_cuenta=num_cuenta, sin_hoja=L.SUBRUBROS_SIN_HOJA_SOPORTE,
+                              ejec_resumen=ejec_resumen)
 
 
 def _excel_control(S, ts_mes: pd.DataFrame) -> bytes:

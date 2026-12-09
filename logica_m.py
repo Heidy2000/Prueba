@@ -1523,7 +1523,8 @@ def escribir_hoja_movimientos(wb, nombre: str, columnas: list, filas: list, form
 
 
 def exportar_soporte(ppto: pd.DataFrame, ejec: pd.DataFrame, cfg: dict, mes: int, rotulo: str = P.V84,
-                     detalle_meses: bool = False, num_cuenta: dict | None = None, sin_hoja: tuple = ()) -> bytes:
+                     detalle_meses: bool = False, num_cuenta: dict | None = None, sin_hoja: tuple = (),
+                     ejec_resumen: pd.DataFrame | None = None) -> bytes:
     """Excel de ejecución de Mantenimiento de UNA compañía:
     - «Resumen»: presupuesto (`rotulo`) de todos los meses del escenario y EJECUCION mes a mes hasta `mes`, por sub-rubro. Los totales son fórmulas.
     - Una hoja por sub-rubro del resumen, con o sin movimientos (Contenedores, Flota y Equipo de transporte, Reparaciones locativas…): los movimientos que componen
@@ -1531,6 +1532,9 @@ def exportar_soporte(ppto: pd.DataFrame, ejec: pd.DataFrame, cfg: dict, mes: int
       cantidad, bodega) y la columna «Fuente».
     Debajo de los TOTALES del resumen hay un control: lo que suman las hojas de movimientos y su diferencia con la ejecución.
     `ppto` (sub_rubro, mes, valor) y `ejec` (movimientos con sub_rubro, mes, valor…) son del MISMO rubro, compañía y año.
+    `ejec_resumen`: ejecución con la que se arma «Resumen» (sub_rubro, mes, valor). Si no se da, es `ejec`. Sirve para que el resumen traiga el
+    ACUMULADO desde el inicio del escenario aunque las hojas de movimientos sean solo del mes consultado (`cfg["desde"]`); el control compara
+    las hojas contra los meses consultados (de `desde` a `mes`) del resumen.
     `num_cuenta`: número de cuenta de SAP por cuenta de SISPO. `detalle_meses` y `sin_hoja` se conservan por compatibilidad: ya no cambian el resultado."""
     from openpyxl import Workbook
     from openpyxl.styles import Font
@@ -1539,7 +1543,8 @@ def exportar_soporte(ppto: pd.DataFrame, ejec: pd.DataFrame, cfg: dict, mes: int
     m0, m1 = cfg["meses"]
     meses = list(range(m0, m1 + 1))
     acumulada = ejec[(ejec["mes"] >= m0) & (ejec["mes"] <= mes)]
-    nombres, orden, p, e = serie_subrubros(ppto, acumulada, cfg)
+    res = acumulada if ejec_resumen is None else ejec_resumen[(ejec_resumen["mes"] >= m0) & (ejec_resumen["mes"] <= mes)]
+    nombres, orden, p, e = serie_subrubros(ppto, res, cfg)
     num_cuenta = {**numeros_cuenta(acumulada), **(num_cuenta or {})}
 
     wb = Workbook()
@@ -1570,10 +1575,17 @@ def exportar_soporte(ppto: pd.DataFrame, ejec: pd.DataFrame, cfg: dict, mes: int
     rc = info["fila_total"] + 2                              # control: las hojas de movimientos deben sumar la ejecución del resumen
     if refs:
         ce = col(info["col_ejec_total"])
+        c_e0 = info["col_ejec_total"] - len(meses)                    # columna del primer mes de la EJECUCION
+        d0 = max(desde_mes(cfg), m0)
+        if d0 > m0:                                                   # hojas de un solo mes: se comparan contra esos meses del resumen
+            a, b = col(c_e0 + d0 - m0), col(c_e0 + min(mes, m1) - m0)
+            comparado, etiqueta = f"SUM({a}{info['fila_total']}:{b}{info['fila_total']})", "la ejecución de los meses consultados"
+        else:
+            comparado, etiqueta = f"{ce}{info['fila_total']}", "la ejecución"
         ws.cell(row=rc, column=1, value="Control · suma de las hojas de movimientos").font = Font(italic=True)
         ws.cell(row=rc, column=info["col_ejec_total"], value="=SUM(" + ",".join(refs) + ")").number_format = FORMATO_DINERO
-        ws.cell(row=rc + 1, column=1, value="Control · diferencia con la ejecución (debe ser 0)").font = Font(italic=True)
-        ws.cell(row=rc + 1, column=info["col_ejec_total"], value=f"=ROUND({ce}{rc}-{ce}{info['fila_total']},2)").number_format = FORMATO_DINERO
+        ws.cell(row=rc + 1, column=1, value=f"Control · diferencia con {etiqueta} (debe ser 0)").font = Font(italic=True)
+        ws.cell(row=rc + 1, column=info["col_ejec_total"], value=f"=ROUND({ce}{rc}-{comparado},2)").number_format = FORMATO_DINERO
     buf = BytesIO()
     wb.save(buf)
     return buf.getvalue()
@@ -1604,7 +1616,8 @@ SISPO_REQUERIDAS = {                            # clave normalizada de la column
 # faltan: el IdKardex se reemplaza por «FILA-n» (n = número de fila del Excel, único y estable) y la referencia queda vacía, o sea
 # PENDIENTE DE CLASIFICACIÓN. La pantalla bloquea la aplicación y `_sispo_aplicar` rechaza los identificadores «FILA-n».
 SISPO_OPCIONALES = {"NOMBRECTA": "cuenta", "CIERRE": "cierre", "EMPRESAAGENCIA": "empresa_txt", "TIPOMOVIMIENTO": "tipo_mov",
-                    "IDKARDEX": "id_kardex", "CODIGOARTICULO": "codigo", "GRUPO": "grupo", "CONCEPTO": "concepto"}
+                    "IDKARDEX": "id_kardex", "CODIGOARTICULO": "codigo", "GRUPO": "grupo", "CONCEPTO": "concepto",
+                    "CANTIDADENTRADA": "cantidad_entrada"}
 PREFIJO_ID_SINTETICO = "FILA-"
 
 
@@ -1725,8 +1738,9 @@ def sispo_leer(archivo) -> pd.DataFrame:
     d["codigo"] = d["codigo"].map(_cod_articulo)
     d["cierre"] = d["cierre"].map(lambda x: _como_texto(x).strip()[:-2] if re.fullmatch(r"\d+\.0", _como_texto(x).strip()) else _como_texto(x).strip())
     d["fecha"] = pd.to_datetime(d["fecha"], errors="coerce")
-    for c in ("cantidad", "costo_unidad", "costo_sin_iva", "costo_con_iva"):
-        d[c] = d[c].map(_num_co)
+    for c in ("cantidad", "cantidad_entrada", "costo_unidad", "costo_sin_iva", "costo_con_iva"):
+        if c in d:
+            d[c] = d[c].map(_num_co)
     return d.reset_index(drop=True)
 
 
@@ -1767,27 +1781,32 @@ SAP_PREVALECE = {"ALSM": ("OTROS",)}
 
 def sispo_filtrar(d: pd.DataFrame, cuentas=(SISPO_CUENTA,), excluir_grupos=()) -> tuple[pd.DataFrame, dict]:
     """Aplica los filtros: número de cuenta («CUENTA») entre los de `cuentas`, «Grupo» fuera de `excluir_grupos` (se compara sin tildes, espacios ni signos:
-    «[6] - ACTIVOS FIJOS» = «6 activos fijos») y «Costo Total Con Iva» negativo. Devuelve las líneas (con el valor en centavos y
-    `cuenta` con el nombre oficial) y los conteos del resumen, también por cuenta (`grupo_excluido`: salidas negativas que se dejaron
-    fuera por su grupo y su valor en centavos). Cada registro cae en UNA sola cuenta (la de su propio número de cuenta, «CUENTA»); las cuentas del
-    archivo que no están en `cuentas` no se tocan y se informan en `otras_cuentas`."""
+    «[6] - ACTIVOS FIJOS» = «6 activos fijos») y «Costo Total Con Iva» distinto de cero. Se conservan las SALIDAS (valor negativo) y también las
+    DEVOLUCIONES y REVERSIONES (entradas, valor positivo): SAP las descuenta del mismo genérico, así que el neto de SISPO es el que debe cuadrar.
+    Devuelve las líneas (con el valor en centavos y `cuenta` con el nombre oficial) y los conteos del resumen, también por cuenta
+    (`grupo_excluido`: movimientos que se dejaron fuera por su grupo y su valor en centavos). Cada registro cae en UNA sola cuenta (la de su propio
+    número de cuenta, «CUENTA»); las cuentas del archivo que no están en `cuentas` no se tocan y se informan en `otras_cuentas`."""
     oficial = d["cuenta_cod"].map(lambda x: cuenta_por_codigo(x, cuentas)) if "cuenta_cod" in d else d["cuenta"].map(lambda x: cuenta_de(x, cuentas))
     f = d[oficial.notna()].assign(cuenta=oficial[oficial.notna()])
     excl = {_canon(g) for g in excluir_grupos}
     fuera = f["grupo"].map(_canon).isin(excl) if excl and "grupo" in f else pd.Series(False, index=f.index)
-    grupo_excluido = dict(salidas=int(((f["costo_con_iva"] < 0) & fuera).sum()),
-                          centavos=int(f.loc[(f["costo_con_iva"] < 0) & fuera, "costo_con_iva"].map(centavos).sum()))
+    hay = f["costo_con_iva"].fillna(0) != 0
+    grupo_excluido = dict(salidas=int((hay & fuera).sum()), centavos=int(f.loc[hay & fuera, "costo_con_iva"].map(centavos).sum()))
     f = f[~fuera]
     sin_valor = int(f["costo_con_iva"].isna().sum())
-    neg = f[f["costo_con_iva"] < 0].copy()
+    neg = f[f["costo_con_iva"].fillna(0) != 0].copy()
     neg["centavos"] = neg["costo_con_iva"].map(centavos)
+    if "cantidad_entrada" in neg:                                    # una devolución trae su cantidad en «Cantidad Entrada» (positiva)
+        dev = neg["centavos"] > 0
+        neg.loc[dev, "cantidad"] = neg.loc[dev, "cantidad_entrada"].fillna(0.0)
     mas_dec = int(((neg["costo_con_iva"] * 100 - neg["centavos"]).abs() > 1e-6).sum())
     por = pd.DataFrame({"cuenta": list(cuentas)})
     por["registros"] = por["cuenta"].map(f["cuenta"].value_counts()).fillna(0).astype(int)
     por["salidas"] = por["cuenta"].map(neg["cuenta"].value_counts()).fillna(0).astype(int)
     por["centavos"] = por["cuenta"].map(neg.groupby("cuenta")["centavos"].sum()).fillna(0).astype("int64")
     otras = d[oficial.isna()]["cuenta"].map(lambda x: " ".join(_como_texto(x).split()) or "(sin cuenta)").value_counts()
-    info = dict(total=len(d), en_cuenta=len(f), negativos=len(neg), sin_valor=sin_valor, con_mas_de_2_decimales=mas_dec,
+    info = dict(total=len(d), en_cuenta=len(f), negativos=int((neg["centavos"] < 0).sum()), devoluciones=int((neg["centavos"] > 0).sum()),
+                devoluciones_centavos=int(neg.loc[neg["centavos"] > 0, "centavos"].sum()), sin_valor=sin_valor, con_mas_de_2_decimales=mas_dec,
                 positivos_en_cuenta=int((f["costo_con_iva"] > 0).sum()), repetidos=int(neg["id_kardex"].duplicated().sum()),
                 por_cuenta=por, otras_cuentas=otras.to_dict(), grupo_excluido=grupo_excluido)
     return neg.reset_index(drop=True), info
@@ -2029,11 +2048,42 @@ def sispo_conciliar(lineas: pd.DataFrame, sap: pd.DataFrame) -> dict:
                 cuadra=cuadra_total)
 
 
+def sispo_conciliar_cc(lin: pd.DataFrame, sap: pd.DataFrame):
+    """Conciliación POR CENTRO DE COSTOS de una cuenta: para cada centro, lo que SAP tiene como genérico debe ser igual (al centavo, con la
+    tolerancia de redondeo) a lo que SISPO trae en ese centro. Excepción: el centro que no cuadra con todo se reintenta sin las salidas de
+    activos fijos. Devuelve (lin_ok, sap_ok, detalle, ids_fuera): las líneas y los movimientos de SAP de los centros que cuadran; una tabla con
+    todos los centros (cc, n_sispo, sap_c, sispo_c, diferencia_c, cuadra, activos_c) y los IdKardex que no se aplican."""
+    kl = lin["cc_codigo"].fillna("").astype(str).str.strip().str.upper()
+    kr = sap["cc"].fillna("").astype(str).str.strip().str.upper() if "cc" in sap else pd.Series("", index=sap.index)
+    sis = lin.groupby(kl)["centavos"].sum()                                      # SISPO viene en negativo (salida)
+    sapc = pd.Series([centavos(v) for v in pd.to_numeric(sap["valor"], errors="coerce").fillna(0.0)], index=sap.index).groupby(kr).sum()
+    af = es_activo_fijo(lin["grupo"]) if "grupo" in lin else pd.Series(False, index=lin.index)
+    buenas, rescatados, filas = set(), set(), []
+    for k in sorted(set(sapc.index) | set(sis.index)):
+        sc, ss = int(sapc.get(k, 0)), int(sis.get(k, 0))
+        ok = k in sapc.index and k in sis.index and cuadra_c(sc + ss)
+        act = int(lin.loc[(kl == k) & af, "centavos"].sum()) if af.any() else 0
+        if not ok and act and k in sapc.index and cuadra_c(sc + ss - act):        # sin activos fijos sí cuadra
+            ok = True
+            rescatados.add(k)
+        if ok:
+            buenas.add(k)
+        filas.append(dict(cc=k, n_sispo=int((kl == k).sum()), sap_c=sc, sispo_c=ss, diferencia_c=sc + ss, cuadra=ok, activos_c=act))
+    quitar = kl.isin(rescatados) & af
+    lin_ok = lin[kl.isin(buenas) & ~quitar]
+    sap_ok = sap[kr.isin(buenas)]
+    ids_fuera = set(lin.loc[~lin.index.isin(lin_ok.index), "id_kardex"]) if "id_kardex" in lin else set()
+    cols = ["cc", "n_sispo", "sap_c", "sispo_c", "diferencia_c", "cuadra", "activos_c"]
+    return lin_ok, sap_ok, pd.DataFrame(filas, columns=cols), ids_fuera
+
+
 def sispo_conciliar_cuentas(lineas: pd.DataFrame, pool: pd.DataFrame, empresa: str, periodo: int | None,
                             cuentas=SISPO_CUENTAS) -> dict:
-    """UNA función para todas las cuentas: por cada una toma sus líneas de SISPO, sus movimientos genéricos de SAP y concilia
-    (misma regla exacta en centavos que Flota). Devuelve {cuenta: dict(lin, sap, conc, estado)}; `estado` es «Cuadra»,
-    «No cuadra», «Sin genérico en SAP» o «Sin salidas en SISPO». Nada se asigna a una cuenta que no sea la de la línea."""
+    """UNA función para todas las cuentas: por cada una toma sus líneas de SISPO, sus movimientos genéricos de SAP y concilia POR CENTRO DE
+    COSTOS (misma regla exacta en centavos). Los centros que cuadran se aplican; los que no, se dejan como SAP los tiene (su genérico no se
+    reemplaza) y se informan en `cc`. Devuelve {cuenta: dict(lin, sap, conc, estado, cc, ids_fuera, activos_excluidos)}; `estado` es «Cuadra»
+    (al menos un centro cuadra), «No cuadra» (ninguno), «Sin genérico en SAP» o «Sin salidas en SISPO». `lin`/`sap` solo traen los centros que
+    cuadran; `ids_fuera` son los IdKardex de SISPO que no se aplican. Nada se asigna a una cuenta que no sea la de la línea."""
     out = {}
     vacio = pool.iloc[0:0] if len(pool) else pool
     for cta in cuentas:
@@ -2045,17 +2095,19 @@ def sispo_conciliar_cuentas(lineas: pd.DataFrame, pool: pd.DataFrame, empresa: s
         conc = sispo_conciliar(lin, sap) if len(lin) else dict(sap_c=int(sum(centavos(v) for v in sap["valor"])) if len(sap) else 0,
                                                                sispo_c=0, distribuido_c=0, n_sap=len(sap), n_sispo=0, cuadra=False,
                                                                diferencia_c=int(sum(centavos(v) for v in sap["valor"])) if len(sap) else 0)
-        estado = ("Sin salidas en SISPO" if not len(lin) else "Sin genérico en SAP" if not len(sap) else
-                  "Cuadra" if conc["cuadra"] else "No cuadra")
-        activos = None
-        if estado == "No cuadra" and "grupo" in lin:                  # excepción: no cuadra con todo -> se reintenta sin activos fijos
-            af = es_activo_fijo(lin["grupo"])
-            if af.any() and (~af).any():
-                c2 = sispo_conciliar(lin[~af], sap)
+        estado = "Sin salidas en SISPO" if not len(lin) else "Sin genérico en SAP" if not len(sap) else "No cuadra"
+        activos, cc, ids_fuera = None, None, set()
+        if estado == "No cuadra":
+            lin_ok, sap_ok, cc, ids_fuera = sispo_conciliar_cc(lin, sap)
+            if len(lin_ok) and len(sap_ok):
+                c2 = sispo_conciliar(lin_ok, sap_ok)
                 if c2["cuadra"]:
-                    activos = dict(n=int(af.sum()), centavos=int(lin.loc[af, "centavos"].sum()))
-                    lin, conc, estado = lin[~af], c2, "Cuadra"
-        out[cta] = dict(lin=lin, sap=sap, conc=conc, estado=estado, activos_excluidos=activos)
+                    af = es_activo_fijo(lin["grupo"]) if "grupo" in lin else pd.Series(False, index=lin.index)
+                    quitadas = lin[af & ~lin.index.isin(lin_ok.index) & lin["cc_codigo"].fillna("").astype(str).str.strip().str.upper()
+                                   .isin(set(cc.loc[cc["cuadra"], "cc"]))]
+                    activos = dict(n=len(quitadas), centavos=int(quitadas["centavos"].sum())) if len(quitadas) else None
+                    lin, sap, conc, estado = lin_ok, sap_ok, c2, "Cuadra"
+        out[cta] = dict(lin=lin, sap=sap, conc=conc, estado=estado, activos_excluidos=activos, cc=cc, ids_fuera=ids_fuera)
     return out
 
 
@@ -2073,13 +2125,15 @@ def sispo_validar_cuentas(lineas: pd.DataFrame, original: pd.DataFrame, por_cuen
         for j in range(i + 1, len(llaves)):
             if llaves[i] & llaves[j]:
                 problemas.append(f"{len(llaves[i] & llaves[j])} movimientos de SAP serían reemplazados por dos cuentas a la vez.")
-    orig = original[original["costo_con_iva"] < 0].copy()
+    orig = original[original["costo_con_iva"].fillna(0) != 0].copy()
     orig["cuenta_of"] = (orig["cuenta_cod"].map(lambda x: cuenta_por_codigo(x, tuple(por_cuenta))) if "cuenta_cod" in orig
                          else orig["cuenta"].map(lambda x: cuenta_de(x, tuple(por_cuenta))))
     orig = orig[orig["cuenta_of"].notna()]
     for cta, v in por_cuenta.items():
         o = orig[orig["cuenta_of"] == cta]
-        if v.get("activos_excluidos"):                       # cuenta que solo cuadró sin activos fijos: el original se compara sin ellos
+        if "ids_fuera" in v:                                 # centros de costo que no cuadran (y activos fijos de los rescatados): no se aplican
+            o = o[~o["id_kardex"].isin(v["ids_fuera"])]
+        elif v.get("activos_excluidos"):                     # versión anterior: cuenta que solo cuadró sin activos fijos
             o = o[~es_activo_fijo(o["grupo"])]
         l = v["lin"]
         if len(o) != len(l) or sum(centavos(x) for x in o["costo_con_iva"]) != (int(l["centavos"].sum()) if len(l) else 0):
@@ -2168,7 +2222,7 @@ def sispo_a_movimientos(lin: pd.DataFrame, rep: pd.DataFrame, plantilla: pd.Data
             "cuenta": "SISPO", "cuenta_nombre": "SISPO · " + cta, "cc": g["cc_codigo"], "cc_nombre": g["cc_nombre"],
             "codigo": d["codigo"], "sub_rubro": d["sub_rubro"], "sub_rubro_sap": d["sub_rubro_sap"], "fuera_flota": False,
             "valor": g["valor_sap"], "sispo": True, "codigo_articulo": g["codigo"], "articulo": g["articulo"],
-            "cantidad": g["cantidad"].abs(), "placa_sispo": g["placa"], "placa_estado_sispo": g["placa_estado"],
+            "cantidad": g["cantidad"].abs() * (1 - 2 * (g["centavos"] > 0)), "placa_sispo": g["placa"], "placa_estado_sispo": g["placa_estado"],
             "concepto_sispo": g["concepto"], "concepto_estado_sispo": g["concepto_estado"], "cuenta_sispo": cta,
             "gerencia": d["gerencia"]})
         if plantilla is not None and len(plantilla) and "llave" in plantilla:
