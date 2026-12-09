@@ -2222,7 +2222,7 @@ def sispo_a_movimientos(lin: pd.DataFrame, rep: pd.DataFrame, plantilla: pd.Data
             "cuenta": "SISPO", "cuenta_nombre": "SISPO · " + cta, "cc": g["cc_codigo"], "cc_nombre": g["cc_nombre"],
             "codigo": d["codigo"], "sub_rubro": d["sub_rubro"], "sub_rubro_sap": d["sub_rubro_sap"], "fuera_flota": False,
             "valor": g["valor_sap"], "sispo": True, "codigo_articulo": g["codigo"], "articulo": g["articulo"],
-            "cantidad": g["cantidad"].abs() * (1 - 2 * (g["centavos"] > 0)), "placa_sispo": g["placa"], "placa_estado_sispo": g["placa_estado"],
+            "cantidad": g["cantidad"].abs() * (1 - 2 * (pd.to_numeric(g["valor_sap"], errors="coerce").fillna(0.0) < 0)), "placa_sispo": g["placa"], "placa_estado_sispo": g["placa_estado"],
             "concepto_sispo": g["concepto"], "concepto_estado_sispo": g["concepto_estado"], "cuenta_sispo": cta,
             "gerencia": d["gerencia"]})
         if plantilla is not None and len(plantilla) and "llave" in plantilla:
